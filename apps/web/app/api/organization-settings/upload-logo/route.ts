@@ -1,77 +1,29 @@
 import { NextResponse } from 'next/server';
-import { createClient, SupabaseClient } from '@supabase/supabase-js';
-
-function getAuthenticatedClient(token: string): SupabaseClient {
-  const url =
-    process.env.NEXT_PUBLIC_SUPABASE_URL ||
-    process.env.SUPABASE_URL ||
-    'https://hhilecvljlzbrdyykpxo.supabase.co';
-
-  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (serviceKey) {
-    return createClient(url, serviceKey, {
-      auth: { persistSession: false, autoRefreshToken: false },
-    });
-  }
-
-  const anonKey =
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-    process.env.SUPABASE_ANON_KEY ||
-    '';
-
-  return createClient(url, anonKey, {
-    auth: {
-      persistSession: false,
-      autoRefreshToken: false,
-    },
-    global: {
-      headers: {
-        Authorization: `Bearer ${token}`,
-      },
-    },
-  });
-}
+import { authorizeRequest } from '@/lib/server-auth';
 
 export async function POST(request: Request) {
   try {
-    const authHeader = request.headers.get('Authorization');
-    const token = authHeader?.replace(/^Bearer\s+/i, '') || '';
-
-    if (!token) {
-      return NextResponse.json({ error: 'Unauthorized: missing access token.' }, { status: 401 });
-    }
-
-    const client = getAuthenticatedClient(token);
-    const { data: { user }, error: userError } = await client.auth.getUser(token);
-
-    if (userError || !user) {
-      return NextResponse.json({ error: 'Unauthorized: invalid session. Please log in again.' }, { status: 401 });
-    }
-
     const formData = await request.formData();
     const file = formData.get('file') as File | null;
-    const organizationId = (formData.get('organizationId') as string)?.trim();
+    const requestedOrgId = (formData.get('organizationId') as string)?.trim() || null;
+
+    const authResult = await authorizeRequest(request, {
+      requiredPermission: 'org.manage',
+      targetOrganizationId: requestedOrgId,
+    });
+
+    if (!authResult.authorized) {
+      return NextResponse.json(
+        { error: authResult.error },
+        { status: authResult.status || 403 }
+      );
+    }
 
     if (!file) {
       return NextResponse.json({ error: 'No logo image file provided.' }, { status: 400 });
     }
 
-    // Verify user belongs to this organization
-    const { data: membership } = await client
-      .from('memberships')
-      .select('organization_id')
-      .eq('user_id', user.id)
-      .eq('organization_id', organizationId)
-      .eq('status', 'active')
-      .limit(1)
-      .maybeSingle();
-
-    if (!membership) {
-      return NextResponse.json(
-        { error: 'You do not have permission to upload assets for this clinic organization.' },
-        { status: 403 }
-      );
-    }
+    const { client, organizationId } = authResult;
 
     // Convert file to Buffer for Supabase Storage upload
     const arrayBuffer = await file.arrayBuffer();

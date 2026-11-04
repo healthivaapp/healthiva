@@ -1,55 +1,18 @@
 import { NextResponse } from 'next/server';
-import { createClient } from '@supabase/supabase-js';
 import { sendStaffInvitationEmail } from '@/lib/email';
-
-function getAuthenticatedClient(token: string): any {
-  const url =
-    process.env.NEXT_PUBLIC_SUPABASE_URL ||
-    process.env.SUPABASE_URL ||
-    'https://hhilecvljlzbrdyykpxo.supabase.co';
-
-  const anonKey =
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-    process.env.SUPABASE_ANON_KEY ||
-    '';
-
-  return createClient(url, anonKey, {
-    auth: { persistSession: false, autoRefreshToken: false },
-    global: {
-      headers: { Authorization: `Bearer ${token}` },
-    },
-  });
-}
+import { authorizeRequest } from '@/lib/server-auth';
 
 export async function POST(request: Request) {
   try {
-    const authHeader = request.headers.get('Authorization');
-    if (!authHeader?.startsWith('Bearer ')) {
-      return NextResponse.json({ error: 'Unauthorized: missing session token.' }, { status: 401 });
+    const authResult = await authorizeRequest(request, {
+      requiredPermission: 'staff.manage',
+    });
+    if (!authResult.authorized) {
+      return NextResponse.json({ error: authResult.error }, { status: authResult.status || 403 });
     }
 
-    const token = authHeader.replace('Bearer ', '').trim();
-    const client = getAuthenticatedClient(token);
-    const { data: { user }, error: userError } = await client.auth.getUser(token);
-
-    if (userError || !user) {
-      return NextResponse.json({ error: 'Unauthorized: invalid session.' }, { status: 401 });
-    }
-
-    // Fetch user's active clinic organization
-    const { data: membership } = await client
-      .from('memberships')
-      .select('id, organization_id, status, organization:organizations(name)')
-      .eq('user_id', user.id)
-      .eq('status', 'active')
-      .limit(1)
-      .maybeSingle();
-
-    if (!membership) {
-      return NextResponse.json({ error: 'No active clinic organization found.' }, { status: 403 });
-    }
-
-    const clinicName = (membership.organization as any)?.name || 'Helix care';
+    const { client, organizationId, organizationName, profile } = authResult;
+    const clinicName = organizationName || 'Helix care';
 
     const body = await request.json();
     const { email, name, role, inviteLink, branches } = body;
@@ -61,16 +24,60 @@ export async function POST(request: Request) {
       );
     }
 
-    // Fetch sender profile name
-    const { data: ownerProfile } = await client
-      .from('profiles')
-      .select('full_name')
-      .eq('id', user.id)
+    const cleanEmail = String(email).trim().toLowerCase();
+
+    // Verify recipient email belongs to a pending invitation or member in caller's organization
+    const { data: matchedInv } = await client
+      .from('staff_invitations')
+      .select('id, email, org_authority, auth_code')
+      .eq('organization_id', organizationId)
+      .ilike('email', cleanEmail)
+      .order('created_at', { ascending: false })
+      .limit(1)
       .maybeSingle();
 
-    const inviterName = ownerProfile?.full_name || 'Clinic Administrator';
+    if (!matchedInv) {
+      const { data: matchedProfiles } = await client
+        .from('profiles')
+        .select('id, email')
+        .ilike('email', cleanEmail);
 
-    // Resolve human-readable branch names if branch IDs or strings passed
+      const profileIds = (matchedProfiles || []).map((p: any) => p.id);
+      let matchedMember: any = null;
+
+      if (profileIds.length > 0) {
+        const { data: mRows } = await client
+          .from('memberships')
+          .select('id, is_primary_owner, org_authority')
+          .eq('organization_id', organizationId)
+          .in('user_id', profileIds)
+          .limit(1)
+          .maybeSingle();
+        matchedMember = mRows;
+      }
+
+      if (!matchedMember) {
+        return NextResponse.json(
+          {
+            error:
+              'Cross-tenant security violation: Recipient email is not associated with any invitation or staff member in your clinic organization.',
+          },
+          { status: 403 }
+        );
+      }
+    } else if (matchedInv.org_authority === 'administrator' && !authResult.isPrimaryOwner) {
+      return NextResponse.json(
+        {
+          error:
+            'Unauthorized: Only the Primary Owner can dispatch or resend Co-Owner invitation emails.',
+        },
+        { status: 403 }
+      );
+    }
+
+    const inviterName = profile?.full_name || 'Clinic Administrator';
+
+    // Resolve human-readable branch names scoped to caller's organization
     let branchNames: string[] = [];
     if (Array.isArray(branches) && branches.length > 0) {
       const firstItem = String(branches[0]);
@@ -79,24 +86,26 @@ export async function POST(request: Request) {
         const { data: cRows } = await client
           .from('clinics')
           .select('name')
+          .eq('organization_id', organizationId)
           .in('id', branches);
         if (cRows && cRows.length > 0) {
           branchNames = cRows.map((c: any) => c.name);
         }
       } else {
-        branchNames = branches.map((b: any) => typeof b === 'string' ? b : b?.name || 'Branch');
+        branchNames = branches.map((b: any) => (typeof b === 'string' ? b : b?.name || 'Branch'));
       }
     }
 
     // Dispatch email via Resend
     const result = await sendStaffInvitationEmail({
-      to: email,
+      to: cleanEmail,
       recipientName: name || 'Staff Member',
       clinicName,
       roleName: role || 'Staff',
       inviteLink,
       inviterName,
       branches: branchNames,
+      authCode: matchedInv?.auth_code || undefined,
     });
 
     if (!result.success) {
@@ -108,7 +117,7 @@ export async function POST(request: Request) {
 
     return NextResponse.json({
       success: true,
-      message: `Invitation email sent successfully to ${email}!`,
+      message: `Invitation email sent successfully to ${cleanEmail}!`,
       deliveryId: result.id,
     });
   } catch (err: any) {
@@ -119,3 +128,4 @@ export async function POST(request: Request) {
     );
   }
 }
+

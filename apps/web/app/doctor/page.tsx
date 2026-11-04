@@ -4,13 +4,16 @@ import React, { useEffect, useState, useCallback } from 'react';
 import { getCurrentUser, getSupabaseClient } from '@healthiva/supabase';
 import { useRouter } from 'next/navigation';
 import { PortalLayout } from '../../components/portal-layout';
+import { PortalRouteGuard } from '../../components/portal-route-guard';
 import { DoctorDashboard } from '../../components/dashboards/doctor-dashboard';
 import { HealthivaScreenLoader } from '../../components/healthiva-screen-loader';
+import { useBranch } from '../../context/branch-context';
 
 export default function DoctorPortalPage() {
   const router = useRouter();
   const [user, setUser] = useState<any>(null);
   const [loading, setLoading] = useState(true);
+  const { loading: branchLoading } = useBranch();
 
   const checkAuth = useCallback(async () => {
     try {
@@ -58,7 +61,7 @@ export default function DoctorPortalPage() {
     };
   }, [checkAuth, router]);
 
-  if (loading) {
+  if (loading || branchLoading) {
     return (
       <HealthivaScreenLoader
         message="Loading Doctor Portal..."
@@ -69,8 +72,10 @@ export default function DoctorPortalPage() {
   }
 
   return (
-    <PortalLayout user={user} defaultPortal="doctor">
-      <DoctorDashboard user={user} />
-    </PortalLayout>
+    <PortalRouteGuard portal="doctor">
+      <PortalLayout user={user} defaultPortal="doctor">
+        <DoctorDashboard user={user} />
+      </PortalLayout>
+    </PortalRouteGuard>
   );
 }

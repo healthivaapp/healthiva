@@ -38,11 +38,12 @@ export default function ClinicDashboardPage() {
   // Route staff members directly to their role-specific portal
   useEffect(() => {
     if (!authLoading && !branchLoading && user && !isOwner) {
-      if (userRole === 'receptionist') {
+      const normalizedRole = String(userRole || '').trim().toLowerCase();
+      if (normalizedRole === 'receptionist') {
         router.replace('/reception');
-      } else if (userRole === 'pharmacist') {
+      } else if (normalizedRole === 'pharmacist') {
         router.replace('/pharmacy');
-      } else if (userRole === 'doctor') {
+      } else if (normalizedRole === 'doctor') {
         router.replace('/doctor');
       }
     }

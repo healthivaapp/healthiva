@@ -8,7 +8,7 @@ import { ShieldCheckIcon } from './icons';
 import { HealthivaScreenLoader } from './healthiva-screen-loader';
 
 export function OwnerRouteGuard({ children }: { children: React.ReactNode }) {
-  const { isOwner, isAdministrator, loading, userRole } = useBranch();
+  const { isOwner, isAdministrator, loading, userRole, hasPermission } = useBranch();
 
   if (loading) {
     return (
@@ -20,7 +20,13 @@ export function OwnerRouteGuard({ children }: { children: React.ReactNode }) {
     );
   }
 
-  if (!isOwner && !isAdministrator) {
+  const canAccessSettings =
+    isOwner ||
+    isAdministrator ||
+    hasPermission('org.manage') ||
+    hasPermission('staff.manage');
+
+  if (!canAccessSettings) {
     return (
       <div className="min-h-[70vh] flex items-center justify-center p-4 font-sans">
         <div className="max-w-md w-full bg-white rounded-3xl border border-slate-200/80 p-8 text-center shadow-lg">

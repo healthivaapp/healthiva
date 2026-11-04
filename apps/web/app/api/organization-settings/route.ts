@@ -1,121 +1,33 @@
 import { NextResponse } from 'next/server';
-import { createClient, SupabaseClient } from '@supabase/supabase-js';
+import { authorizeRequest } from '@/lib/server-auth';
+import { resolveOrgEntitlements } from '@/lib/entitlements';
+import { validateClinicScheduleConfig, DEFAULT_CLINIC_SCHEDULE } from '@/lib/utils/scheduling';
+import {
+  DEFAULT_CHARGE_CATEGORIES,
+  validateChargeCategories,
+  ChargeCategoryConfig,
+} from '@/lib/types/charge-category';
 
 export const dynamic = 'force-dynamic';
 export const revalidate = 0;
 
-// Helper to create a Supabase client authenticated with the caller's Bearer JWT
-function getAuthenticatedClient(token: string): SupabaseClient {
-  const url =
-    process.env.NEXT_PUBLIC_SUPABASE_URL ||
-    process.env.SUPABASE_URL ||
-    'https://hhilecvljlzbrdyykpxo.supabase.co';
-
-  // Prefer Service Role key if configured, otherwise use Anon key with forwarded Bearer JWT
-  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (serviceKey) {
-    return createClient(url, serviceKey, {
-      auth: { persistSession: false, autoRefreshToken: false },
-    });
-  }
-
-  const anonKey =
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-    process.env.SUPABASE_ANON_KEY ||
-    '';
-
-  return createClient(url, anonKey, {
-    auth: {
-      persistSession: false,
-      autoRefreshToken: false,
-    },
-    global: {
-      headers: {
-        Authorization: `Bearer ${token}`,
-      },
-    },
-  });
-}
-
-// Helper to authenticate request and resolve active organization ID
-async function resolveAuthAndOrg(
-  request: Request,
-  bodyOrgId?: string
-): Promise<{
-  client: SupabaseClient;
-  userId: string;
-  organizationId: string;
-  user: any;
-  error?: string;
-  status?: number;
-}> {
-  const authHeader = request.headers.get('Authorization');
-  const token = authHeader?.replace(/^Bearer\s+/i, '') || '';
-
-  if (!token) {
-    return {
-      client: null as any,
-      userId: '',
-      organizationId: '',
-      user: null,
-      error: 'Unauthorized: missing access token.',
-      status: 401,
-    };
-  }
-
-  const client = getAuthenticatedClient(token);
-  const { data: { user }, error: userError } = await client.auth.getUser(token);
-
-  if (userError || !user) {
-    return {
-      client,
-      userId: '',
-      organizationId: '',
-      user: null,
-      error: 'Unauthorized: invalid or expired session. Please log in again.',
-      status: 401,
-    };
-  }
-
-  // 1. Query user's active organization membership using the authenticated client
-  let query = client
-    .from('memberships')
-    .select('organization_id, status')
-    .eq('user_id', user.id)
-    .eq('status', 'active');
-
-  if (bodyOrgId) {
-    query = query.eq('organization_id', bodyOrgId);
-  }
-
-  const { data: membership, error: memError } = await query
-    .order('created_at', { ascending: false })
-    .limit(1)
-    .maybeSingle();
-
-  if (membership?.organization_id) {
-    return { client, userId: user.id, organizationId: membership.organization_id, user };
-  }
-
-  return {
-    client,
-    userId: user.id,
-    organizationId: '',
-    user,
-    error: 'No active clinic organization found for this user account. Please register your clinic on the Free Trial page.',
-    status: 403,
-  };
-}
-
 // GET: Fetch organization settings for the current user's organization
 export async function GET(request: Request) {
   try {
-    const authResult = await resolveAuthAndOrg(request);
-    if (authResult.error) {
-      return NextResponse.json({ error: authResult.error }, { status: authResult.status || 400 });
+    const authResult = await authorizeRequest(request);
+    if (!authResult.authorized) {
+      return NextResponse.json({ error: authResult.error }, { status: authResult.status || 403 });
     }
 
-    const { client, organizationId, user } = authResult;
+    const {
+      client,
+      organizationId,
+      user,
+      entitledModules,
+      configuredModules,
+      effectiveModules,
+      entitlements,
+    } = authResult;
 
     // 1. Fetch organization details
     const { data: org } = await client
@@ -136,6 +48,18 @@ export async function GET(request: Request) {
     const brand = settings?.brand_json || {};
     const modules = settings?.modules_json || {};
 
+    // 4. Resolve organization-level charge categories with safe default fallbacks
+    const rawCategories = workflow.billing_charge_categories;
+    let billingChargeCategories: ChargeCategoryConfig[] = DEFAULT_CHARGE_CATEGORIES;
+    if (Array.isArray(rawCategories) && rawCategories.length > 0) {
+      billingChargeCategories = rawCategories.map((c: any) => ({
+        id: String(c.id || '').trim().toLowerCase(),
+        label: String(c.label || c.name || c.id || '').trim(),
+        is_active: c.is_active !== false,
+        is_default: Boolean(c.is_default),
+      }));
+    }
+
     const formattedData = {
       organizationId,
       organizationName: org?.name || user?.user_metadata?.clinic_name || 'Clinic',
@@ -148,6 +72,12 @@ export async function GET(request: Request) {
         emergencyFeeRupees: typeof workflow.emergency_fee === 'number' ? workflow.emergency_fee / 100 : 500,
         tokenStyle: workflow.token_style || 'T-###',
         resetDaily: workflow.reset_daily !== false,
+        scheduling: workflow.scheduling || DEFAULT_CLINIC_SCHEDULE,
+        branchSchedules: workflow.branch_schedules || {},
+        slotDurationMinutes: workflow.slot_duration_minutes || workflow.scheduling?.slot_duration_minutes || 15,
+        appointmentDurationMinutes: workflow.appointment_duration_minutes || workflow.scheduling?.appointment_duration_minutes || 15,
+        billingChargeCategories,
+        billing_charge_categories: billingChargeCategories,
       },
       brand: {
         logoUrl: brand.logo_url || null,
@@ -157,12 +87,26 @@ export async function GET(request: Request) {
         reception: modules.reception !== false,
         billing: modules.billing !== false,
         whatsappReminders: modules.whatsapp_reminders !== false,
+        whatsapp_reminders: modules.whatsapp_reminders !== false,
         pharmacy: Boolean(modules.pharmacy),
       },
+      entitledModules,
+      configuredModules,
+      effectiveModules,
+      entitlements,
       rawSettings: settings,
     };
 
-    return NextResponse.json({ success: true, settings: formattedData });
+    return NextResponse.json({
+      success: true,
+      settings: formattedData,
+      data: formattedData,
+      entitledModules,
+      configuredModules,
+      effectiveModules,
+      entitlements,
+      rawSettings: settings,
+    });
   } catch (err: any) {
     console.error('[API Organization Settings GET Error]:', err);
     return NextResponse.json(
@@ -172,17 +116,20 @@ export async function GET(request: Request) {
   }
 }
 
-// POST/PUT: Update organization settings
+// POST/PUT: Update organization settings (Owner / Administrator / org.manage only)
 export async function POST(request: Request) {
   try {
     const body = await request.json();
-    const authResult = await resolveAuthAndOrg(request, body.organizationId);
+    const authResult = await authorizeRequest(request, {
+      requiredPermission: 'org.manage',
+      targetOrganizationId: body.organizationId || null,
+    });
 
-    if (authResult.error) {
-      return NextResponse.json({ error: authResult.error }, { status: authResult.status || 400 });
+    if (!authResult.authorized) {
+      return NextResponse.json({ error: authResult.error }, { status: authResult.status || 403 });
     }
 
-    const { client, organizationId } = authResult;
+    const { client, organizationId, entitledModules, entitlements } = authResult;
 
     const {
       specialtyTemplate,
@@ -202,14 +149,20 @@ export async function POST(request: Request) {
     const print_header = String(brand.printHeader || '').trim();
     const logo_url = brand.logoUrl ? String(brand.logoUrl).trim() : null;
 
-    const reception = modules.reception !== false;
-    const billing = modules.billing !== false;
-    const whatsapp_reminders = modules.whatsappReminders !== false;
-    const pharmacy = Boolean(modules.pharmacy);
+    const requestedWhatsapp =
+      modules.whatsapp_reminders !== undefined
+        ? modules.whatsapp_reminders !== false
+        : modules.whatsappReminders !== false;
+
+    // Unentitled modules cannot be activated even if submitted directly to the API
+    const reception = entitledModules.reception ? modules.reception !== false : false;
+    const billing = entitledModules.billing ? modules.billing !== false : false;
+    const whatsapp_reminders = entitledModules.whatsapp_reminders ? requestedWhatsapp : false;
+    const pharmacy = entitledModules.pharmacy ? Boolean(modules.pharmacy) : false;
 
     const specialty_template = String(specialtyTemplate || 'General OPD').trim();
 
-    // Update existing settings row (or insert if not yet created)
+    // Fetch existing settings row (or prepare to insert if not yet created)
     const { data: existing } = await client
       .from('organization_settings')
       .select('id, workflow_json')
@@ -218,6 +171,51 @@ export async function POST(request: Request) {
 
     const existingWorkflow = (existing?.workflow_json as any) || {};
     const existingOverrides = existingWorkflow.role_overrides;
+
+    // Check optional scheduling payload
+    const incomingScheduling = workflow.scheduling || body.scheduling;
+    let validatedScheduling = existingWorkflow.scheduling;
+    let slotDurationMinutes = existingWorkflow.slot_duration_minutes;
+    let appointmentDurationMinutes = existingWorkflow.appointment_duration_minutes;
+
+    if (incomingScheduling && typeof incomingScheduling === 'object') {
+      const valResult = validateClinicScheduleConfig(incomingScheduling);
+      if (!valResult.valid || !valResult.sanitized) {
+        return NextResponse.json(
+          { error: 'Invalid scheduling configuration', details: valResult.errors },
+          { status: 400 }
+        );
+      }
+      validatedScheduling = valResult.sanitized;
+      slotDurationMinutes = valResult.sanitized.slot_duration_minutes;
+      appointmentDurationMinutes = valResult.sanitized.appointment_duration_minutes;
+    }
+
+    // Check optional charge categories payload
+    const incomingCategories =
+      workflow.billingChargeCategories ??
+      workflow.billing_charge_categories ??
+      body.billingChargeCategories ??
+      body.billing_charge_categories;
+
+    let validatedCategories: ChargeCategoryConfig[] | undefined = undefined;
+    if (incomingCategories !== undefined) {
+      const valResult = validateChargeCategories(incomingCategories);
+      if (!valResult.valid || !valResult.categories) {
+        return NextResponse.json(
+          { error: valResult.error || 'Invalid charge category configuration' },
+          { status: 400 }
+        );
+      }
+      validatedCategories = valResult.categories;
+    }
+
+    const savedModulesJson = {
+      reception,
+      billing,
+      whatsapp_reminders,
+      pharmacy,
+    };
 
     const payload = {
       organization_id: organizationId,
@@ -229,18 +227,17 @@ export async function POST(request: Request) {
         emergency_fee,
         token_style,
         reset_daily,
+        ...(validatedScheduling ? { scheduling: validatedScheduling } : {}),
+        ...(slotDurationMinutes ? { slot_duration_minutes: slotDurationMinutes } : {}),
+        ...(appointmentDurationMinutes ? { appointment_duration_minutes: appointmentDurationMinutes } : {}),
         ...(existingOverrides ? { role_overrides: existingOverrides } : {}),
+        ...(validatedCategories !== undefined ? { billing_charge_categories: validatedCategories } : {}),
       },
       brand_json: {
         print_header,
         logo_url,
       },
-      modules_json: {
-        reception,
-        billing,
-        whatsapp_reminders,
-        pharmacy,
-      },
+      modules_json: savedModulesJson,
       updated_at: new Date().toISOString(),
     };
 
@@ -271,10 +268,31 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: saveError.message }, { status: 400 });
     }
 
+    const updatedEntitlements = resolveOrgEntitlements({
+      subscription: {
+        plan_code: entitlements.planCode,
+        status: entitlements.subscriptionStatus,
+        trial_ends_at: entitlements.trialEndsAt,
+        current_period_end: entitlements.currentPeriodEnd,
+      },
+      planRow: {
+        code: entitlements.planCode,
+        name: entitlements.planName,
+        modules: entitlements.entitledModules,
+        features: entitlements.entitledFeatures,
+        limits: entitlements.limits,
+      },
+      configuredModulesRaw: savedModulesJson,
+    });
+
     return NextResponse.json({
       success: true,
       message: 'Organization settings updated successfully.',
       settings: updatedSettings,
+      entitledModules: updatedEntitlements.entitledModules,
+      configuredModules: updatedEntitlements.configuredModules,
+      effectiveModules: updatedEntitlements.effectiveModules,
+      entitlements: updatedEntitlements,
     });
   } catch (err: any) {
     console.error('[API Organization Settings POST Error]:', err);

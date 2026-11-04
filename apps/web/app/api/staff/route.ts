@@ -1,44 +1,20 @@
 import { NextResponse } from 'next/server';
-import { createClient, SupabaseClient } from '@supabase/supabase-js';
+import { createClient } from '@supabase/supabase-js';
 import { sendStaffInvitationEmail } from '@/lib/email';
 import { ALL_PERMISSIONS, DEFAULT_ROLE_PERMISSIONS } from '@/lib/permissions';
+import {
+  authorizeRequest,
+  resolveRoleEffectivePermissions,
+  SYSTEM_ROLE_UUIDS,
+  verifyBranchesBelongToOrg,
+  verifyRoleBelongsToOrg,
+} from '@/lib/server-auth';
 
 export const dynamic = 'force-dynamic';
 export const revalidate = 0;
 
-function getAuthenticatedClient(token: string): SupabaseClient {
-  const url =
-    process.env.NEXT_PUBLIC_SUPABASE_URL ||
-    process.env.SUPABASE_URL ||
-    'https://hhilecvljlzbrdyykpxo.supabase.co';
-
-  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (serviceKey) {
-    return createClient(url, serviceKey, {
-      auth: { persistSession: false, autoRefreshToken: false },
-    });
-  }
-
-  const anonKey =
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-    process.env.SUPABASE_ANON_KEY ||
-    '';
-
-  return createClient(url, anonKey, {
-    auth: { persistSession: false, autoRefreshToken: false },
-    global: {
-      headers: { Authorization: `Bearer ${token}` },
-    },
-  });
-}
-
 // System Role UUID dictionary fallback
-const ROLE_UUIDS: Record<string, string> = {
-  owner: '11111111-1111-1111-1111-111111111111',
-  doctor: '22222222-2222-2222-2222-222222222222',
-  receptionist: '33333333-3333-3333-3333-333333333333',
-  pharmacist: '44444444-4444-4444-4444-444444444444',
-};
+const ROLE_UUIDS: Record<string, string> = SYSTEM_ROLE_UUIDS;
 
 interface ClinicRow {
   id: string;
@@ -97,95 +73,42 @@ interface MembershipRow {
   membership_clinic_scopes?: Array<{ clinic?: ClinicRow | null }> | null;
 }
 
-// Helper to resolve user, membership, role, and organization
-async function resolveUserAndOrg(request: Request) {
-  const authHeader = request.headers.get('Authorization');
-  const token = authHeader?.replace(/^Bearer\s+/i, '') || '';
-
-  if (!token) {
-    return { error: 'Unauthorized: missing access token.', status: 401 };
-  }
-
-  const client = getAuthenticatedClient(token);
-  const { data: { user }, error: userError } = await client.auth.getUser(token);
-
-  if (userError || !user) {
-    return { error: 'Unauthorized: invalid or expired session.', status: 401 };
-  }
-
-  // Fetch user's active membership
-  const { data: membership, error: memError } = await client
-    .from('memberships')
-    .select('id, organization_id, status, is_primary_owner, org_authority, permission_mode, custom_permissions, default_clinic_id')
-    .eq('user_id', user.id)
-    .eq('status', 'active')
-    .order('created_at', { ascending: true })
-    .limit(1)
-    .maybeSingle();
-
-  if (memError || !membership) {
-    return { error: 'No active clinic organization found for this user.', status: 403 };
-  }
-
-  // Fetch user role
-  const { data: memRole } = await client
-    .from('membership_roles')
-    .select('role_id, role:roles(id, name, description, is_custom, can_prescribe)')
-    .eq('membership_id', membership.id)
-    .limit(1)
-    .maybeSingle();
-
-  // Fetch user profile (for email, mobile, full_name, doctor_reg_no)
-  const { data: profile } = await client
-    .from('profiles')
-    .select('id, full_name, email, mobile, doctor_reg_no')
-    .eq('id', user.id)
-    .maybeSingle();
-
-  const roleRow = memRole?.role as { name?: string } | null;
-  const roleName = (roleRow?.name || 'Owner').toLowerCase();
-  const isPrimaryOwner = Boolean(
-    membership.is_primary_owner === true || membership.org_authority === 'primary_owner'
-  );
-  const isOwner =
-    isPrimaryOwner ||
-    membership.org_authority === 'administrator' ||
-    roleName === 'owner';
-
-  return {
-    client,
-    user,
-    profile,
-    membership,
-    isOwner,
-    isPrimaryOwner,
-    orgAuthority: membership.org_authority || (isPrimaryOwner ? 'primary_owner' : 'none'),
-    userRole: roleName,
-    organizationId: membership.organization_id,
-  };
-}
-
-// GET: Fetch all active staff members and pending invitations in organization
+// GET: Fetch all active staff members and pending invitations in organization (Owner / Admin / staff.manage only)
 export async function GET(request: Request) {
   try {
-    const authResult = await resolveUserAndOrg(request);
-    if ('error' in authResult) {
-      return NextResponse.json({ error: authResult.error }, { status: authResult.status || 400 });
+    const authResult = await authorizeRequest(request, {
+      requiredPermission: 'staff.manage',
+    });
+    if (!authResult.authorized) {
+      return NextResponse.json({ error: authResult.error }, { status: authResult.status || 403 });
     }
 
-    const { client, organizationId } = authResult;
+    const { client, organizationId, roleOverrides } = authResult;
 
-    // Fetch organization settings for role_overrides
-    const { data: orgSettings } = await client
-      .from('organization_settings')
-      .select('workflow_json')
-      .eq('organization_id', organizationId)
-      .maybeSingle();
-
-    const roleOverrides = (orgSettings?.workflow_json as any)?.role_overrides || {};
-    const docPerms = roleOverrides.Doctor || roleOverrides.doctor || [...DEFAULT_ROLE_PERMISSIONS.doctor];
-    const recPerms = roleOverrides.Receptionist || roleOverrides.receptionist || [...DEFAULT_ROLE_PERMISSIONS.receptionist];
-    const pharmPerms = roleOverrides.Pharmacist || roleOverrides.pharmacist || [...DEFAULT_ROLE_PERMISSIONS.pharmacist];
+    const docPerms = resolveRoleEffectivePermissions({
+      roleId: ROLE_UUIDS.doctor,
+      roleName: 'Doctor',
+      isCustom: false,
+      canPrescribe: true,
+      defaultRolePermCodes: [...DEFAULT_ROLE_PERMISSIONS.doctor],
+      roleOverrides,
+    });
+    const recPerms = resolveRoleEffectivePermissions({
+      roleId: ROLE_UUIDS.receptionist,
+      roleName: 'Receptionist',
+      isCustom: false,
+      canPrescribe: false,
+      defaultRolePermCodes: [...DEFAULT_ROLE_PERMISSIONS.receptionist],
+      roleOverrides,
+    });
+    const pharmPerms = resolveRoleEffectivePermissions({
+      roleId: ROLE_UUIDS.pharmacist,
+      roleName: 'Pharmacist',
+      isCustom: false,
+      canPrescribe: false,
+      defaultRolePermCodes: [...DEFAULT_ROLE_PERMISSIONS.pharmacist],
+      roleOverrides,
+    });
     const ownerPerms = [...DEFAULT_ROLE_PERMISSIONS.owner];
 
     const roleTemplates: Record<string, string[]> = {
@@ -344,10 +267,13 @@ export async function GET(request: Request) {
         ? Math.max(0, Math.ceil((new Date(inv.expires_at).getTime() - Date.now()) / (1000 * 60 * 60 * 24)))
         : 7;
 
+      const isCoOwnerInvite = inv.org_authority === 'administrator';
+
       return {
         membershipId: inv.id,
         invitationId: inv.id,
-        inviteToken: inv.invite_token,
+        // Mask Co-Owner invite token from non-Primary Owners to prevent privilege escalation
+        inviteToken: isCoOwnerInvite && !authResult.isPrimaryOwner ? null : inv.invite_token,
         fullName: inv.full_name,
         email: inv.email,
         mobile: inv.mobile,
@@ -397,25 +323,21 @@ export async function GET(request: Request) {
 // POST: Invite a new staff member with branch scoping & optional custom permissions
 export async function POST(request: Request) {
   try {
-    const authResult = await resolveUserAndOrg(request);
-    if ('error' in authResult) {
-      return NextResponse.json({ error: authResult.error }, { status: authResult.status || 400 });
+    const authResult = await authorizeRequest(request, {
+      requiredPermission: 'staff.manage',
+    });
+    if (!authResult.authorized) {
+      return NextResponse.json({ error: authResult.error }, { status: authResult.status || 403 });
     }
 
-    const { client, isOwner, organizationId, user } = authResult;
-
-    if (!isOwner) {
-      return NextResponse.json(
-        { error: 'Access denied: Only clinic owners can invite and manage staff.' },
-        { status: 403 }
-      );
-    }
+    const { client, organizationId, user } = authResult;
 
     const body = await request.json();
     const {
       fullName,
       email,
       mobile,
+      roleId: requestedRoleId,
       roleName = 'Doctor',
       branchIds = [],
       orgAuthority = 'none',
@@ -424,6 +346,14 @@ export async function POST(request: Request) {
       permissionMode = 'template',
       customPermissions = null,
     } = body;
+
+    // Guardrail: Only the Primary Owner can invite a Co-Owner / Administrator
+    if (orgAuthority === 'administrator' && !authResult.isPrimaryOwner) {
+      return NextResponse.json(
+        { error: 'Unauthorized: Only the Primary Owner can invite a Co-Owner / Administrator.' },
+        { status: 403 }
+      );
+    }
 
     // Validation
     if (!fullName?.trim() || !email?.trim() || !mobile?.trim()) {
@@ -438,25 +368,25 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'Please assign this staff member to at least one branch location.' }, { status: 400 });
     }
 
+    // Cross-tenant branch validation: Verify all branchIds belong to caller's organization
+    const branchCheck = await verifyBranchesBelongToOrg(client, organizationId, branchIds);
+    if (!branchCheck.valid) {
+      return NextResponse.json({ error: branchCheck.error }, { status: branchCheck.status });
+    }
+
     const cleanRoleName = String(roleName || 'Doctor').trim();
-    const lowerRole = cleanRoleName.toLowerCase();
 
-    // 1. Resolve role ID (query DB or use standard UUID fallback)
-    let roleId = ROLE_UUIDS[lowerRole];
-    const { data: roleRow } = await client
-      .from('roles')
-      .select('id')
-      .ilike('name', cleanRoleName)
-      .limit(1)
-      .maybeSingle();
-
-    if (roleRow?.id) {
-      roleId = roleRow.id;
+    // Cross-tenant role validation: Verify role belongs to caller's organization or is a global system role
+    const roleCheck = await verifyRoleBelongsToOrg(client, organizationId, {
+      roleId: requestedRoleId || null,
+      roleName: cleanRoleName,
+      allowOwnerRole: Boolean(orgAuthority === 'administrator' && authResult.isPrimaryOwner),
+    });
+    if (!roleCheck.valid) {
+      return NextResponse.json({ error: roleCheck.error }, { status: roleCheck.status });
     }
 
-    if (!roleId) {
-      roleId = ROLE_UUIDS.doctor;
-    }
+    const roleId = roleCheck.roleId;
 
     const cleanEmail = email.trim().toLowerCase();
     const cleanMobile = mobile.trim().replace(/\D/g, '');
@@ -557,7 +487,12 @@ export async function POST(request: Request) {
 
     const sanitizedCustomPerms =
       permissionMode === 'custom' && Array.isArray(customPermissions)
-        ? customPermissions.filter((p: any) => ALL_PERMISSIONS.includes(p))
+        ? customPermissions.filter((p: any) => {
+            if (!ALL_PERMISSIONS.includes(p)) return false;
+            if (p === 'org.manage') return false;
+            if (p === 'visits.sign' && !roleCheck.canPrescribe) return false;
+            return true;
+          })
         : null;
 
     // 4. Insert into staff_invitations table
@@ -572,7 +507,10 @@ export async function POST(request: Request) {
         mobile: cleanMobile,
         role_id: roleId,
         branch_ids: branchIds,
-        org_authority: orgAuthority === 'administrator' ? 'administrator' : 'none',
+        org_authority:
+          authResult.isPrimaryOwner && orgAuthority === 'administrator'
+            ? 'administrator'
+            : 'none',
         auth_code: authCode,
         doctor_reg_no: doctorRegNo?.trim() || null,
         specialty: specialty?.trim() || null,
@@ -637,23 +575,14 @@ export async function POST(request: Request) {
       const orgName = orgRow?.name || 'Helix care';
       const inviterName = authResult.profile?.full_name || 'Clinic Administrator';
 
-      // Resolve human-readable branch names for the invitation email
-      let branchNames: string[] = [];
-      if (Array.isArray(branchIds) && branchIds.length > 0) {
-        const { data: cRows } = await client
-          .from('clinics')
-          .select('name')
-          .in('id', branchIds);
-        if (cRows && cRows.length > 0) {
-          branchNames = cRows.map((c: { name: string }) => c.name);
-        }
-      }
+      // Resolve human-readable branch names for the invitation email (already verified via branchCheck)
+      const branchNames: string[] = branchCheck.clinics.map((c) => c.name);
 
       const emailResult = await sendStaffInvitationEmail({
         to: cleanEmail,
         recipientName: fullName.trim(),
         clinicName: orgName,
-        roleName: roleName || 'Staff',
+        roleName: roleCheck.roleName || 'Staff',
         inviteLink,
         inviterName,
         branches: branchNames,
@@ -686,22 +615,17 @@ export async function POST(request: Request) {
   }
 }
 
-// PUT: Update staff member or pending invitation (Owner only)
+// PUT: Update staff member or pending invitation (Owner / Admin / staff.manage only)
 export async function PUT(request: Request) {
   try {
-    const authResult = await resolveUserAndOrg(request);
-    if ('error' in authResult) {
-      return NextResponse.json({ error: authResult.error }, { status: authResult.status || 400 });
+    const authResult = await authorizeRequest(request, {
+      requiredPermission: 'staff.manage',
+    });
+    if (!authResult.authorized) {
+      return NextResponse.json({ error: authResult.error }, { status: authResult.status || 403 });
     }
 
-    const { client, isOwner, organizationId, user } = authResult;
-
-    if (!isOwner) {
-      return NextResponse.json(
-        { error: 'Access denied: Only clinic owners can modify staff settings.' },
-        { status: 403 }
-      );
-    }
+    const { client, organizationId, user } = authResult;
 
     const body = await request.json();
 
@@ -760,15 +684,36 @@ export async function PUT(request: Request) {
       renewExpired,
     } = body;
 
-    // Resolve Role UUID if roleName provided
-    let resolvedRoleId = roleId;
-    if (!resolvedRoleId && roleName) {
-      const lower = roleName.toLowerCase();
-      resolvedRoleId = ROLE_UUIDS[lower];
-      if (!resolvedRoleId) {
-        const { data: rRow } = await client.from('roles').select('id').ilike('name', roleName).maybeSingle();
-        if (rRow) resolvedRoleId = rRow.id;
+    // Cross-tenant branch validation if branchIds provided
+    if (Array.isArray(branchIds) && branchIds.length > 0) {
+      const branchCheck = await verifyBranchesBelongToOrg(client, organizationId, branchIds);
+      if (!branchCheck.valid) {
+        return NextResponse.json({ error: branchCheck.error }, { status: branchCheck.status });
       }
+    }
+
+    // Cross-tenant defaultClinicId validation if provided
+    if (defaultClinicId) {
+      const defaultCheck = await verifyBranchesBelongToOrg(client, organizationId, [defaultClinicId]);
+      if (!defaultCheck.valid) {
+        return NextResponse.json({ error: defaultCheck.error }, { status: defaultCheck.status });
+      }
+    }
+
+    // Cross-tenant role validation if roleId or roleName provided
+    let resolvedRoleId = roleId;
+    if (roleId || roleName) {
+      const isOwnerRoleTarget =
+        roleId === ROLE_UUIDS.owner || String(roleName || '').trim().toLowerCase() === 'owner';
+      const roleCheck = await verifyRoleBelongsToOrg(client, organizationId, {
+        roleId: roleId || null,
+        roleName: roleName || null,
+        allowOwnerRole: isOwnerRoleTarget && authResult.isPrimaryOwner,
+      });
+      if (!roleCheck.valid) {
+        return NextResponse.json({ error: roleCheck.error }, { status: roleCheck.status });
+      }
+      resolvedRoleId = roleCheck.roleId;
     }
 
     // ==========================================
@@ -778,6 +723,36 @@ export async function PUT(request: Request) {
       const targetInvId = invitationId || membershipId;
       if (!targetInvId) {
         return NextResponse.json({ error: 'Invitation ID is required.' }, { status: 400 });
+      }
+
+      // Fetch target invitation to enforce organization isolation and Co-Owner hierarchy
+      const { data: existingInv } = await client
+        .from('staff_invitations')
+        .select('id, organization_id, org_authority')
+        .eq('id', targetInvId)
+        .eq('organization_id', organizationId)
+        .maybeSingle();
+
+      if (!existingInv) {
+        return NextResponse.json({ error: 'Invitation not found.' }, { status: 404 });
+      }
+
+      if (existingInv.org_authority === 'administrator' && !authResult.isPrimaryOwner) {
+        return NextResponse.json(
+          { error: 'Unauthorized: Only the Primary Owner can edit or manage Co-Owner invitations.' },
+          { status: 403 }
+        );
+      }
+
+      if (
+        orgAuthority !== undefined &&
+        orgAuthority === 'administrator' &&
+        !authResult.isPrimaryOwner
+      ) {
+        return NextResponse.json(
+          { error: 'Unauthorized: Only the Primary Owner can assign Administrator authority.' },
+          { status: 403 }
+        );
       }
 
       const invUpdates: Record<string, unknown> = {
@@ -798,7 +773,7 @@ export async function PUT(request: Request) {
         invUpdates.permission_mode = permissionMode === 'custom' ? 'custom' : 'template';
         invUpdates.custom_permissions =
           permissionMode === 'custom' && Array.isArray(customPermissions)
-            ? customPermissions.filter((c: any) => ALL_PERMISSIONS.includes(c))
+            ? customPermissions.filter((c: any) => ALL_PERMISSIONS.includes(c) && c !== 'org.manage')
             : null;
       }
       if (renewExpired || body.renewExpiry || body.renewExpired) {
@@ -918,7 +893,7 @@ export async function PUT(request: Request) {
       memUpdates.permission_mode = permissionMode === 'custom' ? 'custom' : 'template';
       memUpdates.custom_permissions =
         permissionMode === 'custom' && Array.isArray(customPermissions)
-          ? customPermissions.filter((c: any) => ALL_PERMISSIONS.includes(c))
+          ? customPermissions.filter((c: any) => ALL_PERMISSIONS.includes(c) && c !== 'org.manage')
           : null;
     }
     if (defaultClinicId) {
@@ -1065,22 +1040,17 @@ export async function PUT(request: Request) {
   }
 }
 
-// DELETE: Revoke invitation OR remove staff member (Owner only)
+// DELETE: Revoke invitation OR remove staff member (Owner / Admin / staff.manage only)
 export async function DELETE(request: Request) {
   try {
-    const authResult = await resolveUserAndOrg(request);
-    if ('error' in authResult) {
-      return NextResponse.json({ error: authResult.error }, { status: authResult.status || 400 });
+    const authResult = await authorizeRequest(request, {
+      requiredPermission: 'staff.manage',
+    });
+    if (!authResult.authorized) {
+      return NextResponse.json({ error: authResult.error }, { status: authResult.status || 403 });
     }
 
-    const { client, isOwner, organizationId, user } = authResult;
-
-    if (!isOwner) {
-      return NextResponse.json(
-        { error: 'Access denied: Only clinic owners can remove staff or revoke invitations.' },
-        { status: 403 }
-      );
-    }
+    const { client, organizationId, user } = authResult;
 
     const { searchParams } = new URL(request.url);
     const invitationId = searchParams.get('invitationId')?.trim();
@@ -1088,6 +1058,24 @@ export async function DELETE(request: Request) {
 
     // 1. Revoke Pending Invitation
     if (invitationId) {
+      const { data: targetInv } = await client
+        .from('staff_invitations')
+        .select('id, organization_id, org_authority')
+        .eq('id', invitationId)
+        .eq('organization_id', organizationId)
+        .maybeSingle();
+
+      if (!targetInv) {
+        return NextResponse.json({ error: 'Invitation not found.' }, { status: 404 });
+      }
+
+      if (targetInv.org_authority === 'administrator' && !authResult.isPrimaryOwner) {
+        return NextResponse.json(
+          { error: 'Unauthorized: Only the Primary Owner can revoke a Co-Owner invitation.' },
+          { status: 403 }
+        );
+      }
+
       const { error: delErr } = await client
         .from('staff_invitations')
         .delete()

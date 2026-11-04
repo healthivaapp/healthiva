@@ -5,6 +5,7 @@ import NextLink from 'next/link';
 import Image from 'next/image';
 import { usePathname } from 'next/navigation';
 import { useBranch } from '../context/branch-context';
+import { ModuleKey } from '@/lib/entitlements';
 import {
   DashboardIcon,
   CalendarIcon,
@@ -25,6 +26,7 @@ import {
   ShieldCheckIcon,
   PlusIcon,
   StethoscopeIcon,
+  HospitalIcon,
   PanelLeftIcon,
   XIcon,
   BuildingIcon,
@@ -38,6 +40,15 @@ interface PortalSidebarProps {
   activePath?: string;
 }
 
+interface SidebarNavItem {
+  key: string;
+  label: string;
+  icon: React.ComponentType<{ className?: string }>;
+  href: string;
+  permission?: string;
+  moduleKey?: ModuleKey | string;
+}
+
 export function PortalSidebar({ portal, activePath = 'dashboard' }: PortalSidebarProps) {
   const {
     sidebarCollapsed,
@@ -48,6 +59,7 @@ export function PortalSidebar({ portal, activePath = 'dashboard' }: PortalSideba
     mobileSidebarOpen,
     setMobileSidebarOpen,
     hasPermission,
+    isModuleEnabled,
     isOwner,
   } = useBranch();
 
@@ -60,7 +72,9 @@ export function PortalSidebar({ portal, activePath = 'dashboard' }: PortalSideba
     activePath === 'branding' ||
     activePath === 'staff' ||
     activePath === 'roles' ||
+    activePath === 'fields' ||
     pathname === '/settings' ||
+
     pathname.startsWith('/settings/') ||
     pathname === '/organization-settings';
 
@@ -105,58 +119,68 @@ export function PortalSidebar({ portal, activePath = 'dashboard' }: PortalSideba
     { key: 'branding', label: 'Branding & Fees', href: '/organization-settings', icon: FileTextIcon },
     { key: 'staff', label: 'Staff & Scopes', href: '/settings/staff', icon: UsersIcon },
     { key: 'roles', label: 'Role Capabilities', href: '/settings/roles', icon: ShieldCheckIcon },
+    { key: 'fields', label: 'Custom Form Fields', href: '/settings/fields', icon: BoxesIcon },
   ];
+
+
+  const filterNavItems = (items: SidebarNavItem[]) =>
+    items.filter((item) => {
+      const moduleAllowed = !item.moduleKey || (isModuleEnabled ? isModuleEnabled(item.moduleKey as any) : true);
+      const permissionAllowed = !item.permission || (hasPermission ? hasPermission(item.permission) : true);
+      return moduleAllowed && permissionAllowed;
+    });
 
   const getNavItems = () => {
     switch (portal) {
       case 'doctor': {
-        const items = [
+        const items: SidebarNavItem[] = [
           { key: 'dashboard', label: 'Dashboard', icon: DashboardIcon, href: '/doctor' },
-          { key: 'appointments', label: 'My Appointments', icon: CalendarIcon, href: '/doctor?tab=appointments' },
-          { key: 'patients', label: 'Patients', icon: UsersIcon, href: '/doctor?tab=patients', permission: 'visit.read' },
+          { key: 'appointments', label: 'My Appointments', icon: CalendarIcon, href: '/doctor?tab=appointments', moduleKey: 'reception' },
+          { key: 'patients', label: 'Patients', icon: UsersIcon, href: '/doctor?tab=patients', moduleKey: 'reception', permission: 'visit.read' },
           { key: 'records', label: 'Medical Records', icon: FileTextIcon, href: '/doctor?tab=records', permission: 'visit.read' },
           { key: 'prescriptions', label: 'Prescriptions', icon: PillIcon, href: '/doctor?tab=prescriptions', permission: 'visit.write' },
           { key: 'lab-results', label: 'Lab Results', icon: FlaskIcon, href: '/doctor?tab=lab' },
           { key: 'follow-ups', label: 'Follow-ups', icon: ClockIcon, href: '/doctor?tab=followups' },
           { key: 'messages', label: 'Messages', icon: MessageSquareIcon, href: '/doctor?tab=messages' },
         ];
-        return items.filter((item) => !item.permission || (hasPermission && hasPermission(item.permission)));
+        return filterNavItems(items);
       }
       case 'receptionist': {
-        const items = [
-          { key: 'dashboard', label: 'Dashboard', icon: DashboardIcon, href: '/reception' },
-          { key: 'appointments', label: 'Appointments', icon: CalendarIcon, href: '/reception?tab=appointments' },
-          { key: 'patients', label: 'Patients', icon: UsersIcon, href: '/reception?tab=patients', permission: 'patient.register' },
-          { key: 'queue', label: 'Check-in / Queue', icon: UserCheckIcon, href: '/reception?tab=queue', permission: 'queue.manage' },
-          { key: 'billing', label: 'Billing & Payments', icon: ReceiptIcon, href: '/reception?tab=billing', permission: 'billing.collect' },
-          { key: 'messages', label: 'Messages', icon: MessageSquareIcon, href: '/reception?tab=messages' },
-          { key: 'reports', label: 'Reports', icon: BarChartIcon, href: '/reception?tab=reports', permission: 'reports.read' },
+        const items: SidebarNavItem[] = [
+          // Primary Receptionist Workflow (Unified front desk queue & appointments workspace)
+          { key: 'dashboard', label: 'Front Desk & Queue', icon: DashboardIcon, href: '/reception', moduleKey: 'reception' },
+          { key: 'billing', label: 'Billing & Receipts', icon: ReceiptIcon, href: '/reception?tab=billing', moduleKey: 'billing', permission: 'billing.collect' },
+
+          // Module-Driven Optional Extensions (shown only if clinic has module enabled AND user has permission)
+          { key: 'pharmacy', label: 'Pharmacy Counter', icon: PillIcon, href: '/pharmacy', moduleKey: 'pharmacy', permission: 'pharmacy.dispense' },
         ];
-        return items.filter((item) => !item.permission || (hasPermission && hasPermission(item.permission)));
+        return filterNavItems(items);
       }
       case 'pharmacy': {
-        const items = [
-          { key: 'dashboard', label: 'Dashboard', icon: DashboardIcon, href: '/pharmacy' },
-          { key: 'prescriptions', label: 'Prescriptions', icon: PillIcon, href: '/pharmacy?tab=prescriptions', permission: 'visit.read' },
-          { key: 'dispense', label: 'Dispense History', icon: FileTextIcon, href: '/pharmacy?tab=dispense', permission: 'pharmacy.dispense' },
-          { key: 'inventory', label: 'Inventory', icon: BoxesIcon, href: '/pharmacy?tab=inventory' },
-          { key: 'purchase-orders', label: 'Purchase Orders', icon: ShoppingCartIcon, href: '/pharmacy?tab=orders' },
-          { key: 'suppliers', label: 'Suppliers', icon: TruckIcon, href: '/pharmacy?tab=suppliers' },
-          { key: 'reports', label: 'Reports', icon: BarChartIcon, href: '/pharmacy?tab=reports', permission: 'reports.read' },
+        const items: SidebarNavItem[] = [
+          { key: 'dashboard', label: 'Dashboard', icon: DashboardIcon, href: '/pharmacy', moduleKey: 'pharmacy', permission: 'pharmacy.dispense' },
+          { key: 'prescriptions', label: 'Prescriptions', icon: PillIcon, href: '/pharmacy?tab=prescriptions', moduleKey: 'pharmacy', permission: 'visit.read' },
+          { key: 'dispense', label: 'Dispense History', icon: FileTextIcon, href: '/pharmacy?tab=dispense', moduleKey: 'pharmacy', permission: 'pharmacy.dispense' },
+          { key: 'inventory', label: 'Inventory', icon: BoxesIcon, href: '/pharmacy?tab=inventory', moduleKey: 'pharmacy', permission: 'pharmacy.dispense' },
+          { key: 'purchase-orders', label: 'Purchase Orders', icon: ShoppingCartIcon, href: '/pharmacy?tab=orders', moduleKey: 'pharmacy', permission: 'pharmacy.dispense' },
+          { key: 'suppliers', label: 'Suppliers', icon: TruckIcon, href: '/pharmacy?tab=suppliers', moduleKey: 'pharmacy', permission: 'pharmacy.dispense' },
+          { key: 'reports', label: 'Reports', icon: BarChartIcon, href: '/pharmacy?tab=reports', moduleKey: 'pharmacy', permission: 'reports.read' },
         ];
-        return items.filter((item) => !item.permission || (hasPermission && hasPermission(item.permission)));
+        return filterNavItems(items);
       }
       case 'owner':
-      default:
-        return [
+      default: {
+        const items: SidebarNavItem[] = [
           { key: 'dashboard', label: 'Dashboard', icon: DashboardIcon, href: '/dashboard' },
-          { key: 'analytics', label: 'Analytics', icon: ActivityIcon, href: '/dashboard?tab=analytics' },
-          { key: 'appointments', label: 'Appointments', icon: CalendarIcon, href: '/dashboard?tab=appointments' },
-          { key: 'patients', label: 'Patients', icon: UsersIcon, href: '/dashboard?tab=patients' },
-          { key: 'billing', label: 'Billing & Revenue', icon: ReceiptIcon, href: '/dashboard?tab=billing' },
-          { key: 'pharmacy', label: 'Pharmacy', icon: PillIcon, href: '/pharmacy' },
-          { key: 'inventory', label: 'Inventory', icon: BoxesIcon, href: '/dashboard?tab=inventory' },
+          { key: 'analytics', label: 'Analytics', icon: ActivityIcon, href: '/dashboard?tab=analytics', permission: 'reports.read' },
+          { key: 'appointments', label: 'Appointments', icon: CalendarIcon, href: '/dashboard?tab=appointments', moduleKey: 'reception' },
+          { key: 'patients', label: 'Patients', icon: UsersIcon, href: '/dashboard?tab=patients', moduleKey: 'reception', permission: 'patient.register' },
+          { key: 'billing', label: 'Billing & Revenue', icon: ReceiptIcon, href: '/dashboard?tab=billing', moduleKey: 'billing', permission: 'billing.collect' },
+          { key: 'pharmacy', label: 'Pharmacy', icon: PillIcon, href: '/pharmacy', moduleKey: 'pharmacy', permission: 'pharmacy.dispense' },
+          { key: 'inventory', label: 'Inventory', icon: BoxesIcon, href: '/dashboard?tab=inventory', moduleKey: 'pharmacy', permission: 'pharmacy.dispense' },
         ];
+        return filterNavItems(items);
+      }
     }
   };
 
@@ -348,7 +372,10 @@ export function PortalSidebar({ portal, activePath = 'dashboard' }: PortalSideba
           <nav className={`py-2 space-y-1 ${isCollapsed ? 'px-2.5' : 'px-3'}`}>
             {navItems.map((item) => {
               const Icon = item.icon;
-              const isActive = activePath === item.key || (item.key === 'dashboard' && pathname === item.href);
+              const isActive =
+                activePath === item.key ||
+                (item.key === 'visits' && activePath === 'queue') ||
+                (item.key === 'dashboard' && pathname === item.href);
               return (
                 <NextLink
                   key={item.key}

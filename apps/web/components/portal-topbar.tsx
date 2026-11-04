@@ -21,7 +21,9 @@ import {
   MailIcon,
   XIcon,
   MenuIcon,
+  UserIcon,
 } from './icons';
+import { getInitials } from '@/lib/avatar';
 import { PortalType } from './portal-sidebar';
 
 interface PortalTopbarProps {
@@ -115,22 +117,25 @@ export function PortalTopbar({ user, currentPortal, onSwitchPortal }: PortalTopb
     currentUser?.email?.split('@')[0] ||
     'Clinic Member';
 
-  // Strip accidental "Dr." or "Dr " prefix if the user is NOT in doctor portal or role
-  const isDoctorRole = currentPortal === 'doctor' || userRole === 'doctor' || (isOwner && mode === 'doctor');
+  // Strip accidental "Dr." or "Dr " prefix if the user is NOT an actual doctor or owner in doctor mode
+  const normalizedUserRole = String(userRole || '').trim().toLowerCase();
+  const isDoctorRole =
+    normalizedUserRole === 'doctor' ||
+    (isOwner && (mode === 'doctor' || currentPortal === 'doctor'));
   const cleanBaseName = rawFullName.replace(/^dr\.?\s*/i, '');
   const displayName = isDoctorRole ? `Dr. ${cleanBaseName}` : cleanBaseName;
+  const userInitials = getInitials(rawFullName, user?.email || currentUser?.email);
 
   // Real clinical specialty (e.g. Pediatrician, Dentist, General Physician) or staff role
-  const roleSubtitle =
-    currentPortal === 'doctor'
-      ? (specialty || 'General Physician')
-      : currentPortal === 'receptionist'
-      ? 'Receptionist'
-      : currentPortal === 'pharmacy'
-      ? 'Pharmacist'
-      : isOwner
-      ? 'Clinic Owner'
-      : 'Staff Member';
+  const roleSubtitle = isDoctorRole
+    ? specialty || 'General Physician'
+    : normalizedUserRole === 'receptionist' || (!isOwner && currentPortal === 'receptionist')
+    ? 'Receptionist'
+    : normalizedUserRole === 'pharmacist' || (!isOwner && currentPortal === 'pharmacy')
+    ? 'Pharmacist'
+    : isOwner
+    ? 'Clinic Owner'
+    : userRole || 'Staff Member';
 
   const getSearchPlaceholder = () => {
     switch (currentPortal) {
@@ -143,6 +148,38 @@ export function PortalTopbar({ user, currentPortal, onSwitchPortal }: PortalTopb
       case 'owner':
       default:
         return 'Search anything...';
+    }
+  };
+
+  const handlePortalSelect = (targetPortal: PortalType) => {
+    setRoleDropdownOpen(false);
+
+    if (onSwitchPortal) {
+      onSwitchPortal(targetPortal);
+    }
+
+    if (targetPortal === 'owner') {
+      if (mode !== 'owner') setMode('owner');
+      if (
+        !pathname.startsWith('/dashboard') &&
+        !pathname.startsWith('/settings') &&
+        !pathname.startsWith('/organization-settings')
+      ) {
+        router.push('/dashboard');
+      }
+    } else if (targetPortal === 'doctor') {
+      if (mode !== 'doctor') setMode('doctor');
+      if (!pathname.startsWith('/doctor')) {
+        router.push('/doctor');
+      }
+    } else if (targetPortal === 'receptionist') {
+      if (!pathname.startsWith('/reception')) {
+        router.push('/reception');
+      }
+    } else if (targetPortal === 'pharmacy') {
+      if (!pathname.startsWith('/pharmacy')) {
+        router.push('/pharmacy');
+      }
     }
   };
 
@@ -159,14 +196,16 @@ export function PortalTopbar({ user, currentPortal, onSwitchPortal }: PortalTopb
           <MenuIcon className="w-5 h-5" />
         </button>
 
-        <div className="relative flex-1 min-w-0">
-          <SearchIcon className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
-            placeholder={getSearchPlaceholder()}
-            className="w-full pl-9 pr-3 sm:pr-4 py-2 text-xs rounded-xl bg-slate-50 border border-slate-200/70 text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-1 focus:ring-[#009fe3] focus:border-[#009fe3] transition-all"
-          />
-        </div>
+        {currentPortal !== 'receptionist' && (
+          <div className="relative flex-1 min-w-0">
+            <SearchIcon className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              placeholder={getSearchPlaceholder()}
+              className="w-full pl-9 pr-3 sm:pr-4 py-2 text-xs rounded-xl bg-slate-50 border border-slate-200/70 text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-1 focus:ring-[#009fe3] focus:border-[#009fe3] transition-all"
+            />
+          </div>
+        )}
       </div>
 
       {/* Right Controls */}
@@ -250,8 +289,8 @@ export function PortalTopbar({ user, currentPortal, onSwitchPortal }: PortalTopb
           )}
         </div>
 
-        {/* Portal Preview Switcher (Only visible to Owners in Owner Mode) */}
-        {onSwitchPortal && isOwner && mode === 'owner' && (
+        {/* Portal Preview Switcher (Visible to Owners across all modes & portal views) */}
+        {isOwner && (
           <div className="relative hidden sm:block shrink-0" ref={roleRef}>
             <button
               onClick={() => setRoleDropdownOpen(!roleDropdownOpen)}
@@ -272,10 +311,7 @@ export function PortalTopbar({ user, currentPortal, onSwitchPortal }: PortalTopb
                 {(['doctor', 'receptionist', 'pharmacy', 'owner'] as PortalType[]).map((p) => (
                   <button
                     key={p}
-                    onClick={() => {
-                      onSwitchPortal(p);
-                      setRoleDropdownOpen(false);
-                    }}
+                    onClick={() => handlePortalSelect(p)}
                     className={`w-full text-left px-3 py-2 text-xs font-bold capitalize flex items-center justify-between cursor-pointer ${
                       currentPortal === p ? 'bg-sky-50 text-[#009fe3]' : 'hover:bg-slate-50 text-slate-700'
                     }`}
@@ -347,7 +383,7 @@ export function PortalTopbar({ user, currentPortal, onSwitchPortal }: PortalTopb
             className="flex items-center gap-2 p-1 sm:pl-2 sm:pr-2.5 sm:py-1 rounded-xl hover:bg-slate-50 transition-colors cursor-pointer w-auto lg:w-[185px] shrink-0 text-left"
           >
             <div className="w-8 h-8 rounded-full bg-[#042451] text-white text-xs font-extrabold flex items-center justify-center ring-2 ring-sky-100 shrink-0">
-              {displayName.charAt(0).toUpperCase()}
+              {userInitials}
             </div>
             <div className="hidden lg:flex flex-col text-left w-[115px] shrink-0 min-w-0">
               <span className="text-xs font-bold text-slate-900 leading-tight truncate">
@@ -364,8 +400,17 @@ export function PortalTopbar({ user, currentPortal, onSwitchPortal }: PortalTopb
             <div className="absolute right-0 mt-2 w-56 bg-white rounded-2xl border border-slate-200 shadow-xl py-2 z-50">
               <div className="px-4 py-2 border-b border-slate-100">
                 <p className="text-xs font-bold text-slate-900 truncate">{displayName}</p>
-                <p className="text-[10px] text-slate-400">{user?.email || 'Logged In'}</p>
+                <p className="text-[10px] text-slate-400 truncate">{userProfile?.email || user?.email || currentUser?.email || 'Logged In'}</p>
               </div>
+
+              <NextLink
+                href="/profile"
+                onClick={() => setProfileDropdownOpen(false)}
+                className="w-full text-left px-4 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 flex items-center gap-2 cursor-pointer"
+              >
+                <UserIcon className="w-3.5 h-3.5 text-slate-400" />
+                <span>Profile</span>
+              </NextLink>
 
               {isOwner && (
                 <button
@@ -388,7 +433,6 @@ export function PortalTopbar({ user, currentPortal, onSwitchPortal }: PortalTopb
                   </span>
                 </button>
               )}
-
 
               <button
                 onClick={() => {

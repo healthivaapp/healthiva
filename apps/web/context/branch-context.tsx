@@ -2,6 +2,12 @@
 
 import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
 import { getCurrentUser, getSupabaseClient } from '@healthiva/supabase';
+import {
+  ModuleKey,
+  ModulesMap,
+  ResolvedOrgEntitlements,
+  resolveOrgEntitlements,
+} from '@/lib/entitlements';
 
 export interface Branch {
   id: string;
@@ -20,6 +26,7 @@ export interface UserProfile {
   email: string;
   mobile?: string | null;
   specialty?: string | null;
+  doctorRegNo?: string | null;
 }
 
 export function formatSpecialtyTitle(raw?: string | null): string {
@@ -55,12 +62,20 @@ interface BranchContextType {
   orgAuthority: string;
   userRole: SystemRole;
   userPermissions: string[];
+  canPrescribe: boolean;
+  entitledModules: ModulesMap;
+  configuredModules: ModulesMap;
+  effectiveModules: ModulesMap;
+  activeModules: ModulesMap;
+  entitlements: ResolvedOrgEntitlements;
+  isModuleEnabled: (moduleKey: ModuleKey) => boolean;
   hasPermission: (key: string) => boolean;
   mode: AppMode;
   toggleMode: () => void;
   setMode: (mode: AppMode) => void;
   currentUser: any;
   userProfile: UserProfile | null;
+  updateUserProfile: (updates: Partial<UserProfile>) => void;
   specialty: string;
   organizationName: string;
   logoUrl: string | null;
@@ -75,6 +90,8 @@ interface BranchContextType {
   toggleMobileSidebar: () => void;
 }
 
+const DEFAULT_ENTITLEMENTS = resolveOrgEntitlements();
+
 const BranchContext = createContext<BranchContextType | undefined>(undefined);
 
 export function BranchProvider({ children }: { children: React.ReactNode }) {
@@ -85,23 +102,55 @@ export function BranchProvider({ children }: { children: React.ReactNode }) {
   const [isPrimaryOwner, setIsPrimaryOwner] = useState<boolean>(false);
   const [isAdministrator, setIsAdministrator] = useState<boolean>(false);
   const [orgAuthority, setOrgAuthority] = useState<string>('none');
-  const [userRole, setUserRole] = useState<SystemRole>('doctor');
+  const [userRole, setUserRole] = useState<SystemRole>(() => {
+    if (typeof window !== 'undefined') {
+      return (localStorage.getItem('healthiva_user_role') as SystemRole) || '';
+    }
+    return '';
+  });
   const [userPermissions, setUserPermissions] = useState<string[]>([]);
+  const [canPrescribe, setCanPrescribe] = useState<boolean>(false);
+  const [entitledModules, setEntitledModules] = useState<ModulesMap>(
+    DEFAULT_ENTITLEMENTS.entitledModules
+  );
+  const [configuredModules, setConfiguredModules] = useState<ModulesMap>(
+    DEFAULT_ENTITLEMENTS.configuredModules
+  );
+  const [effectiveModules, setEffectiveModules] = useState<ModulesMap>(
+    DEFAULT_ENTITLEMENTS.effectiveModules
+  );
+  const [entitlements, setEntitlements] = useState<ResolvedOrgEntitlements>(
+    DEFAULT_ENTITLEMENTS
+  );
   const [mode, setModeState] = useState<AppMode>('owner');
 
   const [isSuspended, setIsSuspended] = useState<boolean>(false);
   const [suspendedReason, setSuspendedReason] = useState<string | null>(null);
 
+  const isModuleEnabled = useCallback(
+    (moduleKey: ModuleKey): boolean => {
+      return Boolean(effectiveModules[moduleKey]);
+    },
+    [effectiveModules]
+  );
+
   const hasPermission = useCallback(
     (key: string): boolean => {
-      if (isPrimaryOwner) return true;
-      if (isOwner && key !== 'visits.sign') return true;
+      // Universal NMC Clinical Invariant: visits.sign ALWAYS requires verified prescriber status + NMC registration number
+      // (already evaluated into userPermissions on the server for ALL users, including Primary Owner)
+      if (key === 'visits.sign') {
+        return userPermissions.includes('visits.sign');
+      }
+      if (isPrimaryOwner || isOwner) return true;
       return userPermissions.includes(key);
     },
     [isOwner, isPrimaryOwner, userPermissions]
   );
   const [currentUser, setCurrentUser] = useState<any>(null);
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
+  const updateUserProfile = useCallback((updates: Partial<UserProfile>) => {
+    setUserProfile((prev) => (prev ? { ...prev, ...updates } : null));
+  }, []);
   const [specialty, setSpecialty] = useState<string>('General Physician');
   const [organizationName, setOrganizationName] = useState<string>('Healthiva Clinic');
   const [logoUrl, setLogoUrl] = useState<string | null>(null);
@@ -174,11 +223,20 @@ export function BranchProvider({ children }: { children: React.ReactNode }) {
       setCurrentUser(user);
 
       const supabase = getSupabaseClient();
-      const { data: { session } } = await supabase.auth.getSession();
-      const token = session?.access_token;
+      let session = (await supabase.auth.getSession()).data?.session;
+      let token = session?.access_token;
+
+      // On fresh tab reload or hard refresh, Supabase might need an asynchronous tick to recover the session from storage
+      if (!token && user) {
+        await new Promise((r) => setTimeout(r, 120));
+        session = (await supabase.auth.getSession()).data?.session;
+        token = session?.access_token;
+      }
 
       if (!token) {
-        setLoading(false);
+        if (!user) {
+          setLoading(false);
+        }
         return;
       }
 
@@ -213,12 +271,51 @@ export function BranchProvider({ children }: { children: React.ReactNode }) {
           const authLevel = data.orgAuthority || (primaryCheck ? 'primary_owner' : adminCheck ? 'administrator' : 'none');
 
           setUserRole(resolvedRole);
+          if (typeof window !== 'undefined') {
+            localStorage.setItem('healthiva_user_role', resolvedRole);
+            if (user?.id) {
+              localStorage.setItem(`healthiva_user_role_${user.id}`, resolvedRole);
+            }
+          }
           setIsOwner(ownerCheck);
           setIsPrimaryOwner(primaryCheck);
           setIsAdministrator(adminCheck);
           setOrgAuthority(authLevel);
           if (Array.isArray(data.userPermissions)) {
             setUserPermissions(data.userPermissions);
+          }
+          setCanPrescribe(Boolean(data.canPrescribe ?? (Array.isArray(data.userPermissions) && data.userPermissions.includes('visits.sign'))));
+
+          if (data.entitledModules && typeof data.entitledModules === 'object') {
+            setEntitledModules({
+              reception: data.entitledModules.reception !== false,
+              billing: data.entitledModules.billing !== false,
+              pharmacy: Boolean(data.entitledModules.pharmacy),
+              whatsapp_reminders: Boolean(data.entitledModules.whatsapp_reminders),
+            });
+          }
+
+          if (data.configuredModules && typeof data.configuredModules === 'object') {
+            setConfiguredModules({
+              reception: data.configuredModules.reception !== false,
+              billing: data.configuredModules.billing !== false,
+              pharmacy: Boolean(data.configuredModules.pharmacy),
+              whatsapp_reminders: Boolean(data.configuredModules.whatsapp_reminders),
+            });
+          }
+
+          const resolvedModules = data.effectiveModules || data.configuredModules;
+          if (resolvedModules && typeof resolvedModules === 'object') {
+            setEffectiveModules({
+              reception: resolvedModules.reception !== false,
+              billing: resolvedModules.billing !== false,
+              pharmacy: Boolean(resolvedModules.pharmacy),
+              whatsapp_reminders: Boolean(resolvedModules.whatsapp_reminders),
+            });
+          }
+
+          if (data.entitlements && typeof data.entitlements === 'object') {
+            setEntitlements(data.entitlements);
           }
 
           // Populate real user profile and specialty
@@ -237,6 +334,7 @@ export function BranchProvider({ children }: { children: React.ReactNode }) {
             email: data.profile?.email || user.email || '',
             mobile: data.profile?.mobile || user.user_metadata?.mobile || null,
             specialty: rawSpecialty,
+            doctorRegNo: data.profile?.doctor_reg_no || null,
           });
 
           if (rawSpecialty) {
@@ -339,8 +437,16 @@ export function BranchProvider({ children }: { children: React.ReactNode }) {
           setIsPrimaryOwner(false);
           setIsAdministrator(false);
           setOrgAuthority('none');
-          setUserRole('doctor');
+          setUserRole('');
+          if (typeof window !== 'undefined') {
+            localStorage.removeItem('healthiva_user_role');
+          }
           setUserPermissions([]);
+          setCanPrescribe(false);
+          setEntitledModules(DEFAULT_ENTITLEMENTS.entitledModules);
+          setConfiguredModules(DEFAULT_ENTITLEMENTS.configuredModules);
+          setEffectiveModules(DEFAULT_ENTITLEMENTS.effectiveModules);
+          setEntitlements(DEFAULT_ENTITLEMENTS);
           setLoading(false);
         }
       });
@@ -404,12 +510,20 @@ export function BranchProvider({ children }: { children: React.ReactNode }) {
         orgAuthority,
         userRole,
         userPermissions,
+        canPrescribe,
+        entitledModules,
+        configuredModules,
+        effectiveModules,
+        activeModules: effectiveModules,
+        entitlements,
+        isModuleEnabled,
         hasPermission,
         mode,
         toggleMode,
         setMode,
         currentUser,
         userProfile,
+        updateUserProfile,
         specialty,
         organizationName,
         logoUrl,

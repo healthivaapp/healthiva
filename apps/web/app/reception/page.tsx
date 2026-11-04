@@ -4,13 +4,16 @@ import React, { useEffect, useState, useCallback } from 'react';
 import { getCurrentUser, getSupabaseClient } from '@healthiva/supabase';
 import { useRouter } from 'next/navigation';
 import { PortalLayout } from '../../components/portal-layout';
+import { PortalRouteGuard } from '../../components/portal-route-guard';
 import { ReceptionistDashboard } from '../../components/dashboards/receptionist-dashboard';
 import { HealthivaScreenLoader } from '../../components/healthiva-screen-loader';
+import { useBranch } from '../../context/branch-context';
 
 export default function ReceptionPortalPage() {
   const router = useRouter();
   const [user, setUser] = useState<any>(null);
   const [loading, setLoading] = useState(true);
+  const { loading: branchLoading } = useBranch();
 
   const checkAuth = useCallback(async () => {
     try {
@@ -58,7 +61,7 @@ export default function ReceptionPortalPage() {
     };
   }, [checkAuth, router]);
 
-  if (loading) {
+  if (loading || branchLoading) {
     return (
       <HealthivaScreenLoader
         message="Loading Receptionist Portal..."
@@ -69,8 +72,20 @@ export default function ReceptionPortalPage() {
   }
 
   return (
-    <PortalLayout user={user} defaultPortal="receptionist">
-      <ReceptionistDashboard user={user} />
-    </PortalLayout>
+    <PortalRouteGuard portal="reception">
+      <PortalLayout user={user} defaultPortal="receptionist">
+        <React.Suspense
+          fallback={
+            <HealthivaScreenLoader
+              message="Loading Receptionist Desk..."
+              subMessage="Preparing appointments and token queue"
+              fullScreen={false}
+            />
+          }
+        >
+          <ReceptionistDashboard user={user} />
+        </React.Suspense>
+      </PortalLayout>
+    </PortalRouteGuard>
   );
 }

@@ -1,5 +1,4 @@
 import { NextResponse } from 'next/server';
-import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import {
   PermissionCode,
   ALL_PERMISSIONS,
@@ -7,97 +6,14 @@ import {
   MASTER_PERMISSIONS,
   PERMISSION_CATEGORIES,
 } from '@/lib/permissions';
+import {
+  authorizeRequest,
+  resolveRoleEffectivePermissions,
+  syncRoleOverridesInSettings,
+} from '@/lib/server-auth';
 
 export const dynamic = 'force-dynamic';
 export const revalidate = 0;
-
-function getAuthenticatedClient(token: string): SupabaseClient {
-  const url =
-    process.env.NEXT_PUBLIC_SUPABASE_URL ||
-    process.env.SUPABASE_URL ||
-    'https://hhilecvljlzbrdyykpxo.supabase.co';
-
-  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (serviceKey) {
-    return createClient(url, serviceKey, {
-      auth: { persistSession: false, autoRefreshToken: false },
-    });
-  }
-
-  const anonKey =
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-    process.env.SUPABASE_ANON_KEY ||
-    '';
-
-  return createClient(url, anonKey, {
-    auth: { persistSession: false, autoRefreshToken: false },
-    global: {
-      headers: { Authorization: `Bearer ${token}` },
-    },
-  });
-}
-
-// Verify caller is Owner or Administrator
-async function resolveAuthority(request: Request) {
-  const authHeader = request.headers.get('Authorization');
-  const token = authHeader?.replace(/^Bearer\s+/i, '') || '';
-
-  if (!token) {
-    return { error: 'Unauthorized: missing access token.', status: 401 };
-  }
-
-  const client = getAuthenticatedClient(token);
-  const {
-    data: { user },
-    error: userError,
-  } = await client.auth.getUser(token);
-
-  if (userError || !user) {
-    return { error: 'Unauthorized: invalid or expired session.', status: 401 };
-  }
-
-  // Fetch active membership
-  const { data: membership, error: memError } = await client
-    .from('memberships')
-    .select('id, organization_id, is_primary_owner, org_authority, status')
-    .eq('user_id', user.id)
-    .eq('status', 'active')
-    .limit(1)
-    .maybeSingle();
-
-  if (memError || !membership) {
-    return { error: 'No active clinic organization found for this user.', status: 403 };
-  }
-
-  // Fetch role for legacy 'owner' fallback
-  const { data: memRole } = await client
-    .from('membership_roles')
-    .select('role:roles(name)')
-    .eq('membership_id', membership.id)
-    .limit(1)
-    .maybeSingle();
-
-  const roleName = ((memRole?.role as any)?.name || '').toLowerCase();
-  const isAuthorized =
-    membership.is_primary_owner === true ||
-    membership.org_authority === 'primary_owner' ||
-    membership.org_authority === 'administrator' ||
-    roleName === 'owner';
-
-  if (!isAuthorized) {
-    return {
-      error: 'Access denied: Only clinic Owners and Administrators can customize role capabilities.',
-      status: 403,
-    };
-  }
-
-  return {
-    client,
-    user,
-    organizationId: membership.organization_id,
-    isPrimaryOwner: membership.is_primary_owner || membership.org_authority === 'primary_owner',
-  };
-}
 
 // Default fallback roles ensuring UI is never blank
 const DEFAULT_ROLES = [
@@ -133,86 +49,75 @@ const DEFAULT_ROLES = [
 // GET: Fetch system & custom roles and their effective permissions
 export async function GET(request: Request) {
   try {
-    const authResult = await resolveAuthority(request);
-    if ('error' in authResult) {
-      return NextResponse.json({ error: authResult.error }, { status: authResult.status || 400 });
+    const authResult = await authorizeRequest(request, {
+      requiredPermission: ['org.manage', 'staff.manage'],
+    });
+    if (!authResult.authorized) {
+      return NextResponse.json({ error: authResult.error }, { status: authResult.status || 403 });
     }
 
-    const { client, organizationId } = authResult;
+    const { client, organizationId, roleOverrides } = authResult;
 
-    // 1. Fetch all roles applicable to this organization (System roles + Custom roles)
-    const { data: roles, error: rolesError } = await client
-      .from('roles')
-      .select('id, name, description, icon, is_custom, can_prescribe, organization_id')
-      .or(`organization_id.is.null,organization_id.eq.${organizationId}`)
-      .neq('name', 'Owner')
-      .order('is_custom', { ascending: true })
-      .order('name', { ascending: true });
+    const [
+      { data: roles },
+      { data: allPermissions },
+      { data: orgRolePerms },
+      { data: defaultRolePerms },
+    ] = await Promise.all([
+      client
+        .from('roles')
+        .select('id, name, description, icon, is_custom, can_prescribe, organization_id')
+        .or(`organization_id.is.null,organization_id.eq.${organizationId}`)
+        .neq('name', 'Owner')
+        .order('is_custom', { ascending: true })
+        .order('name', { ascending: true }),
+      client.from('permissions').select('id, code, description'),
+      client
+        .from('organization_role_permissions')
+        .select('role_id, permission:permissions(code)')
+        .eq('organization_id', organizationId),
+      client.from('role_permissions').select('role_id, permission:permissions(code)'),
+    ]);
 
-    // 2. Fetch all canonical permissions
-    const { data: allPermissions } = await client
-      .from('permissions')
-      .select('id, code, description');
+    const roleMappings =
+      roles && roles.length > 0
+        ? roles.map((role: any) => {
+            const clinicPermCodes = (orgRolePerms || [])
+              .filter((orp: any) => orp.role_id === role.id)
+              .map((orp: any) =>
+                Array.isArray(orp.permission) ? orp.permission[0]?.code : orp.permission?.code
+              )
+              .filter(Boolean);
 
-    // 3. Fetch organization_role_permissions (Replacement Model Single Source of Truth)
-    const { data: orgRolePerms } = await client
-      .from('organization_role_permissions')
-      .select('role_id, permission:permissions(code)')
-      .eq('organization_id', organizationId);
+            const defPermCodes = (defaultRolePerms || [])
+              .filter((drp: any) => drp.role_id === role.id)
+              .map((drp: any) =>
+                Array.isArray(drp.permission) ? drp.permission[0]?.code : drp.permission?.code
+              )
+              .filter(Boolean);
 
-    // 4. Fetch factory default role_permissions
-    const { data: defaultRolePerms } = await client
-      .from('role_permissions')
-      .select('role_id, permission:permissions(code)');
+            const activeCodes = resolveRoleEffectivePermissions({
+              roleId: String(role.id),
+              roleName: String(role.name),
+              isCustom: Boolean(role.is_custom),
+              canPrescribe: Boolean(role.can_prescribe),
+              orgRolePermCodes: clinicPermCodes,
+              defaultRolePermCodes: defPermCodes,
+              roleOverrides,
+            });
 
-    // 5. Fetch organization_settings workflow_json for legacy fallback
-    const { data: orgSettings } = await client
-      .from('organization_settings')
-      .select('workflow_json')
-      .eq('organization_id', organizationId)
-      .maybeSingle();
-
-    const legacyOverrides = (orgSettings?.workflow_json as any)?.role_overrides || {};
-
-    // 6. Assemble role list
-    let roleMappings = (roles && roles.length > 0)
-      ? roles.map((role: any) => {
-          // Check if clinic customized this role in organization_role_permissions
-          const clinicPermRows = (orgRolePerms || []).filter((orp: any) => orp.role_id === role.id);
-          let activeCodes: string[] = [];
-
-          if (clinicPermRows.length > 0) {
-            // Clinic has configured overrides in table
-            activeCodes = clinicPermRows.map((orp: any) => orp.permission?.code).filter(Boolean);
-          } else {
-            // Check legacy JSON overrides
-            const legacyCodes = legacyOverrides[role.name] || legacyOverrides[role.name.toLowerCase()];
-            if (Array.isArray(legacyCodes)) {
-              activeCodes = legacyCodes;
-            } else {
-              // Fallback to factory defaults
-              const defRows = (defaultRolePerms || []).filter((drp: any) => drp.role_id === role.id);
-              if (defRows.length > 0) {
-                activeCodes = defRows.map((drp: any) => drp.permission?.code).filter(Boolean);
-              } else {
-                const defFallback = DEFAULT_ROLES.find(r => r.roleName.toLowerCase() === role.name.toLowerCase());
-                activeCodes = defFallback ? [...defFallback.permissions] : [];
-              }
-            }
-          }
-
-          return {
-            roleId: role.id,
-            roleName: role.name,
-            description: role.description,
-            icon: role.icon || 'shield',
-            isCustom: Boolean(role.is_custom),
-            canPrescribe: Boolean(role.can_prescribe),
-            organizationId: role.organization_id,
-            permissions: activeCodes,
-          };
-        })
-      : DEFAULT_ROLES;
+            return {
+              roleId: role.id,
+              roleName: role.name,
+              description: role.description,
+              icon: role.icon || 'shield',
+              isCustom: Boolean(role.is_custom),
+              canPrescribe: Boolean(role.can_prescribe),
+              organizationId: role.organization_id,
+              permissions: activeCodes,
+            };
+          })
+        : DEFAULT_ROLES;
 
     return NextResponse.json(
       {
@@ -251,17 +156,23 @@ export async function GET(request: Request) {
 // POST: Update permission codes for a role
 export async function POST(request: Request) {
   try {
-    const authResult = await resolveAuthority(request);
-    if ('error' in authResult) {
-      return NextResponse.json({ error: authResult.error }, { status: authResult.status || 400 });
+    const authResult = await authorizeRequest(request, {
+      requiredPermission: 'org.manage',
+    });
+    if (!authResult.authorized) {
+      return NextResponse.json({ error: authResult.error }, { status: authResult.status || 403 });
     }
 
     const { client, organizationId } = authResult;
     const body = await request.json();
-    const { roleId, roleName, permissionCodes } = body;
+    const { roleId, roleName } = body;
+    const permissionCodes = body.permissionCodes ?? body.permissions;
 
     if ((!roleId && !roleName) || !Array.isArray(permissionCodes)) {
-      return NextResponse.json({ error: 'Role identifier and permissionCodes array are required.' }, { status: 400 });
+      return NextResponse.json(
+        { error: 'Role identifier and permissionCodes array are required.' },
+        { status: 400 }
+      );
     }
 
     // Sanitize incoming permission codes to canonical 11 keys
@@ -303,6 +214,13 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'Role not found.' }, { status: 404 });
     }
 
+    if (String(targetRoleRow.name || '').trim().toLowerCase() === 'owner') {
+      return NextResponse.json(
+        { error: 'The Owner role is immutable and cannot be modified.' },
+        { status: 400 }
+      );
+    }
+
     // Cross-tenant verification: If role has organization_id, it MUST match caller org
     if (targetRoleRow.organization_id && targetRoleRow.organization_id !== organizationId) {
       return NextResponse.json(
@@ -313,7 +231,7 @@ export async function POST(request: Request) {
 
     // Medical Prescriber Rule: Only certified prescribers can hold visits.sign
     if (!targetRoleRow.can_prescribe && sanitizedCodes.includes('visits.sign')) {
-      sanitizedCodes = sanitizedCodes.filter(c => c !== 'visits.sign');
+      sanitizedCodes = sanitizedCodes.filter((c) => c !== 'visits.sign');
     }
 
     const effectiveRoleName = targetRoleRow.name;
@@ -331,8 +249,14 @@ export async function POST(request: Request) {
       });
 
       if (!rpcErr && rpcRes && rpcRes.success) {
-        // Also sync legacy organization_settings for zero-risk backward compatibility
-        syncLegacyRoleOverrides(client, organizationId, effectiveRoleName, sanitizedCodes).catch(() => {});
+        // Sync explicit role override (including empty `[]`) into organization_settings.workflow_json.role_overrides
+        await syncRoleOverridesInSettings(
+          client,
+          organizationId,
+          targetRoleId,
+          effectiveRoleName,
+          sanitizedCodes
+        );
         return NextResponse.json({
           success: true,
           message: `Capabilities updated for ${effectiveRoleName} role in your clinic!`,
@@ -343,14 +267,12 @@ export async function POST(request: Request) {
     }
 
     // 3. Direct Relational Upsert: Replacement Model on organization_role_permissions
-    // Delete existing clinic overrides for this role
     await client
       .from('organization_role_permissions')
       .delete()
       .eq('organization_id', organizationId)
       .eq('role_id', targetRoleId);
 
-    // Insert new sanitized codes
     if (sanitizedCodes.length > 0) {
       const { data: perms } = await client
         .from('permissions')
@@ -367,8 +289,14 @@ export async function POST(request: Request) {
       }
     }
 
-    // Sync legacy organization_settings
-    await syncLegacyRoleOverrides(client, organizationId, effectiveRoleName, sanitizedCodes);
+    // Sync explicit role override (including empty `[]`) into organization_settings.workflow_json.role_overrides
+    await syncRoleOverridesInSettings(
+      client,
+      organizationId,
+      targetRoleId,
+      effectiveRoleName,
+      sanitizedCodes
+    );
 
     return NextResponse.json({
       success: true,
@@ -376,46 +304,15 @@ export async function POST(request: Request) {
     });
   } catch (err: any) {
     console.error('[API Roles Permissions POST error]:', err);
-    return NextResponse.json({ error: err?.message || 'Failed to update role permissions.' }, { status: 500 });
+    return NextResponse.json(
+      { error: err?.message || 'Failed to update role permissions.' },
+      { status: 500 }
+    );
   }
 }
 
-// Helper to keep organization_settings.workflow_json in sync
-async function syncLegacyRoleOverrides(
-  client: SupabaseClient,
-  organizationId: string,
-  roleName: string,
-  sanitizedCodes: string[]
-) {
-  try {
-    const { data: currentSettings } = await client
-      .from('organization_settings')
-      .select('workflow_json')
-      .eq('organization_id', organizationId)
-      .maybeSingle();
-
-    const currentWorkflow = (currentSettings?.workflow_json as any) || {};
-    const currentOverrides = currentWorkflow.role_overrides || {};
-
-    const updatedWorkflow = {
-      ...currentWorkflow,
-      role_overrides: {
-        ...currentOverrides,
-        [roleName]: sanitizedCodes,
-        [roleName.toLowerCase()]: sanitizedCodes,
-      },
-    };
-
-    if (currentSettings) {
-      await client
-        .from('organization_settings')
-        .update({
-          workflow_json: updatedWorkflow,
-          updated_at: new Date().toISOString(),
-        })
-        .eq('organization_id', organizationId);
-    }
-  } catch (err) {
-    console.warn('[syncLegacyRoleOverrides non-critical error]:', err);
-  }
+export async function PUT(request: Request) {
+  return POST(request);
 }
+
+

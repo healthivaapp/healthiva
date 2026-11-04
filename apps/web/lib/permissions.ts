@@ -245,12 +245,18 @@ export function resolveEffectivePermissions(
 
 /**
  * Helper to check if a permission is granted.
+ * Note: `visits.sign` ALWAYS requires verified prescriber status + NMC registration number
+ * (reflected in `userPermissions`), even for Primary Owners and Administrators.
  */
 export function hasPermission(
   userPermissions: string[],
   permission: PermissionCode,
   isOwner: boolean = false
 ): boolean {
+  if (permission === 'visits.sign') {
+    return userPermissions.includes('visits.sign');
+  }
   if (isOwner) return true;
   return userPermissions.includes(permission);
 }
+

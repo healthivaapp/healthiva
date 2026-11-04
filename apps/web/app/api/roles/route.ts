@@ -1,150 +1,69 @@
 import { NextResponse } from 'next/server';
-import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import { PermissionCode, ALL_PERMISSIONS } from '@/lib/permissions';
+import {
+  authorizeRequest,
+  resolveRoleEffectivePermissions,
+  syncRoleOverridesInSettings,
+} from '@/lib/server-auth';
 
 export const dynamic = 'force-dynamic';
 export const revalidate = 0;
 
-function getAuthenticatedClient(token: string): SupabaseClient {
-  const url =
-    process.env.NEXT_PUBLIC_SUPABASE_URL ||
-    process.env.SUPABASE_URL ||
-    'https://hhilecvljlzbrdyykpxo.supabase.co';
-
-  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (serviceKey) {
-    return createClient(url, serviceKey, {
-      auth: { persistSession: false, autoRefreshToken: false },
-    });
-  }
-
-  const anonKey =
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-    process.env.SUPABASE_ANON_KEY ||
-    '';
-
-  return createClient(url, anonKey, {
-    auth: { persistSession: false, autoRefreshToken: false },
-    global: {
-      headers: { Authorization: `Bearer ${token}` },
-    },
-  });
-}
-
-// Verify caller is Primary Owner or Administrator
-async function resolveAuthority(request: Request) {
-  const authHeader = request.headers.get('Authorization');
-  const token = authHeader?.replace(/^Bearer\s+/i, '') || '';
-
-  if (!token) {
-    return { error: 'Unauthorized: missing access token.', status: 401 };
-  }
-
-  const client = getAuthenticatedClient(token);
-  const {
-    data: { user },
-    error: userError,
-  } = await client.auth.getUser(token);
-
-  if (userError || !user) {
-    return { error: 'Unauthorized: invalid or expired session.', status: 401 };
-  }
-
-  // Fetch active membership
-  const { data: membership, error: memError } = await client
-    .from('memberships')
-    .select('id, organization_id, is_primary_owner, org_authority, status')
-    .eq('user_id', user.id)
-    .eq('status', 'active')
-    .limit(1)
-    .maybeSingle();
-
-  if (memError || !membership) {
-    return { error: 'No active clinic organization found for this user.', status: 403 };
-  }
-
-  // Fetch role for legacy 'owner' fallback
-  const { data: memRole } = await client
-    .from('membership_roles')
-    .select('role:roles(name)')
-    .eq('membership_id', membership.id)
-    .limit(1)
-    .maybeSingle();
-
-  const roleName = ((memRole?.role as any)?.name || '').toLowerCase();
-  const isAuthorized =
-    membership.is_primary_owner === true ||
-    membership.org_authority === 'primary_owner' ||
-    membership.org_authority === 'administrator' ||
-    roleName === 'owner';
-
-  if (!isAuthorized) {
-    return {
-      error: 'Access denied: Only clinic Owners and Administrators can manage roles.',
-      status: 403,
-    };
-  }
-
-  return {
-    client,
-    user,
-    organizationId: membership.organization_id,
-    isPrimaryOwner: membership.is_primary_owner || membership.org_authority === 'primary_owner',
-  };
-}
-
 // GET: Fetch all roles available for this organization
 export async function GET(request: Request) {
   try {
-    const authResult = await resolveAuthority(request);
-    if ('error' in authResult) {
-      return NextResponse.json({ error: authResult.error }, { status: authResult.status || 400 });
-    }
-
-    const { client, organizationId } = authResult;
-
-    // 1. Try unified RPC get_organization_roles
-    const { data: rpcRoles, error: rpcError } = await client.rpc('get_organization_roles', {
-      p_org_id: organizationId,
+    const authResult = await authorizeRequest(request, {
+      requiredPermission: ['org.manage', 'staff.manage'],
     });
-
-    if (!rpcError && Array.isArray(rpcRoles) && rpcRoles.length > 0) {
-      return NextResponse.json({ success: true, roles: rpcRoles });
+    if (!authResult.authorized) {
+      return NextResponse.json({ error: authResult.error }, { status: authResult.status || 403 });
     }
 
-    // 2. Direct query fallback
-    const { data: roles, error: rolesError } = await client
-      .from('roles')
-      .select('id, name, description, icon, is_custom, can_prescribe, organization_id')
-      .or(`organization_id.is.null,organization_id.eq.${organizationId}`)
-      .neq('name', 'Owner')
-      .order('is_custom', { ascending: true })
-      .order('name', { ascending: true });
+    const { client, organizationId, roleOverrides } = authResult;
+
+    // Fetch roles and organization_role_permissions directly so empty permission sets (`[]`) are respected accurately
+    const [{ data: roles, error: rolesError }, { data: orgRolePerms }, { data: defaultRolePerms }] =
+      await Promise.all([
+        client
+          .from('roles')
+          .select('id, name, description, icon, is_custom, can_prescribe, organization_id')
+          .or(`organization_id.is.null,organization_id.eq.${organizationId}`)
+          .neq('name', 'Owner')
+          .order('is_custom', { ascending: true })
+          .order('name', { ascending: true }),
+        client
+          .from('organization_role_permissions')
+          .select('role_id, permission:permissions(code)')
+          .eq('organization_id', organizationId),
+        client
+          .from('role_permissions')
+          .select('role_id, permission:permissions(code)'),
+      ]);
 
     if (rolesError) {
       return NextResponse.json({ error: rolesError.message }, { status: 500 });
     }
 
-    // Fetch effective permissions from organization_role_permissions or role_permissions
-    const { data: orgRolePerms } = await client
-      .from('organization_role_permissions')
-      .select('role_id, permission:permissions(code)')
-      .eq('organization_id', organizationId);
-
-    const { data: defaultRolePerms } = await client
-      .from('role_permissions')
-      .select('role_id, permission:permissions(code)');
-
     const mapped = (roles || []).map((r) => {
       const clinicPerms = (orgRolePerms || [])
         .filter((orp: any) => orp.role_id === r.id)
-        .map((orp: any) => orp.permission?.code)
+        .map((orp: any) => (Array.isArray(orp.permission) ? orp.permission[0]?.code : orp.permission?.code))
         .filter(Boolean);
 
       const defaultPerms = (defaultRolePerms || [])
         .filter((drp: any) => drp.role_id === r.id)
-        .map((drp: any) => drp.permission?.code)
+        .map((drp: any) => (Array.isArray(drp.permission) ? drp.permission[0]?.code : drp.permission?.code))
         .filter(Boolean);
+
+      const effectivePerms = resolveRoleEffectivePermissions({
+        roleId: String(r.id),
+        roleName: String(r.name),
+        isCustom: Boolean(r.is_custom),
+        canPrescribe: Boolean(r.can_prescribe),
+        orgRolePermCodes: clinicPerms,
+        defaultRolePermCodes: defaultPerms,
+        roleOverrides,
+      });
 
       return {
         id: r.id,
@@ -154,7 +73,7 @@ export async function GET(request: Request) {
         is_custom: Boolean(r.is_custom),
         can_prescribe: Boolean(r.can_prescribe),
         organization_id: r.organization_id,
-        permissions: clinicPerms.length > 0 ? clinicPerms : defaultPerms,
+        permissions: effectivePerms,
       };
     });
 
@@ -168,9 +87,15 @@ export async function GET(request: Request) {
 // POST: Create or update a custom role
 export async function POST(request: Request) {
   try {
-    const authResult = await resolveAuthority(request);
-    if ('error' in authResult) {
-      return NextResponse.json({ error: authResult.error }, { status: authResult.status || 400 });
+    const authResult = await authorizeRequest(request, {
+      requiredPermission: 'org.manage',
+      requiredFeature: 'rbac.custom_roles',
+    });
+    if (!authResult.authorized) {
+      return NextResponse.json(
+        { error: authResult.error, code: authResult.code },
+        { status: authResult.status || 403 }
+      );
     }
 
     const { client, organizationId } = authResult;
@@ -184,6 +109,25 @@ export async function POST(request: Request) {
     const trimmedName = name.trim();
     if (trimmedName.toLowerCase() === 'owner') {
       return NextResponse.json({ error: 'Cannot create or modify the Owner role.' }, { status: 400 });
+    }
+
+    // If roleId is provided, verify it belongs to caller's organization
+    if (roleId) {
+      const { data: existingRole } = await client
+        .from('roles')
+        .select('id, organization_id, is_custom')
+        .eq('id', roleId)
+        .maybeSingle();
+
+      if (!existingRole) {
+        return NextResponse.json({ error: 'Role not found.' }, { status: 404 });
+      }
+      if (existingRole.organization_id && existingRole.organization_id !== organizationId) {
+        return NextResponse.json(
+          { error: 'Cross-tenant security violation: Role belongs to another clinic organization.' },
+          { status: 403 }
+        );
+      }
     }
 
     // Sanitize permission codes
@@ -214,6 +158,13 @@ export async function POST(request: Request) {
     });
 
     if (!rpcError && rpcResult && rpcResult.success) {
+      await syncRoleOverridesInSettings(
+        client,
+        organizationId,
+        rpcResult.role_id || roleId,
+        trimmedName,
+        finalCodes
+      );
       return NextResponse.json({ success: true, roleId: rpcResult.role_id });
     }
 
@@ -281,6 +232,14 @@ export async function POST(request: Request) {
       }
     }
 
+    await syncRoleOverridesInSettings(
+      client,
+      organizationId,
+      targetRoleId,
+      trimmedName,
+      finalCodes
+    );
+
     return NextResponse.json({ success: true, roleId: targetRoleId });
   } catch (err: any) {
     console.error('[API Roles POST error]:', err);
@@ -291,9 +250,11 @@ export async function POST(request: Request) {
 // DELETE: Delete a custom role
 export async function DELETE(request: Request) {
   try {
-    const authResult = await resolveAuthority(request);
-    if ('error' in authResult) {
-      return NextResponse.json({ error: authResult.error }, { status: authResult.status || 400 });
+    const authResult = await authorizeRequest(request, {
+      requiredPermission: 'org.manage',
+    });
+    if (!authResult.authorized) {
+      return NextResponse.json({ error: authResult.error }, { status: authResult.status || 403 });
     }
 
     const { client, organizationId } = authResult;
@@ -304,6 +265,26 @@ export async function DELETE(request: Request) {
       return NextResponse.json({ error: 'Role id parameter is required.' }, { status: 400 });
     }
 
+    // Verify target role exists, is custom, and belongs to caller's organization
+    const { data: targetRole } = await client
+      .from('roles')
+      .select('id, name, is_custom, organization_id')
+      .eq('id', roleId)
+      .maybeSingle();
+
+    if (!targetRole) {
+      return NextResponse.json({ error: 'Role not found.' }, { status: 404 });
+    }
+    if (!targetRole.is_custom) {
+      return NextResponse.json({ error: 'System roles cannot be deleted.' }, { status: 400 });
+    }
+    if (targetRole.organization_id !== organizationId) {
+      return NextResponse.json(
+        { error: 'Cross-tenant security violation: Role belongs to another organization.' },
+        { status: 403 }
+      );
+    }
+
     // 1. Try RPC delete_custom_role
     const { data: rpcResult, error: rpcError } = await client.rpc('delete_custom_role', {
       p_org_id: organizationId,
@@ -311,6 +292,7 @@ export async function DELETE(request: Request) {
     });
 
     if (!rpcError && rpcResult && rpcResult.success) {
+      await syncRoleOverridesInSettings(client, organizationId, roleId, targetRole.name, [], true);
       return NextResponse.json({ success: true });
     }
 
@@ -366,9 +348,12 @@ export async function DELETE(request: Request) {
       return NextResponse.json({ error: delErr.message }, { status: 500 });
     }
 
+    await syncRoleOverridesInSettings(client, organizationId, roleId, targetRole.name, [], true);
+
     return NextResponse.json({ success: true });
   } catch (err: any) {
     console.error('[API Roles DELETE error]:', err);
     return NextResponse.json({ error: err.message || 'Internal server error' }, { status: 500 });
   }
 }
+

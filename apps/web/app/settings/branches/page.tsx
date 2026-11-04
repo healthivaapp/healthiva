@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useEffect } from 'react';
+import Link from 'next/link';
 import { SettingsLayout } from '../../../components/settings-layout';
 import { useBranch, Branch } from '../../../context/branch-context';
 import { getCurrentUser, getSupabaseClient } from '@healthiva/supabase';
@@ -11,6 +12,7 @@ import {
   PlusIcon,
   PencilIcon,
   AlertTriangleIcon,
+  CalendarIcon,
 } from '../../../components/icons';
 
 export default function BranchesSettingsPage() {
@@ -383,14 +385,24 @@ export default function BranchesSettingsPage() {
               </div>
 
               {/* Card Bottom Actions */}
-              <div className="pt-4 border-t border-slate-100 flex items-center justify-between gap-2">
-                <button
-                  onClick={() => openEditModal(branch)}
-                  className="text-xs font-bold text-slate-600 hover:text-slate-900 px-3 py-1.5 rounded-lg hover:bg-slate-100 transition-colors cursor-pointer flex items-center gap-1.5"
-                >
-                  <PencilIcon className="w-3.5 h-3.5 text-slate-400" />
-                  <span>Edit Details</span>
-                </button>
+              <div className="pt-4 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => openEditModal(branch)}
+                    className="text-xs font-bold text-slate-600 hover:text-slate-900 px-2.5 py-1.5 rounded-lg hover:bg-slate-100 transition-colors cursor-pointer flex items-center gap-1.5"
+                  >
+                    <PencilIcon className="w-3.5 h-3.5 text-slate-400" />
+                    <span>Edit</span>
+                  </button>
+
+                  <Link
+                    href={`/organization-settings?tab=scheduling&branchId=${branch.id}`}
+                    className="text-xs font-bold text-[#009fe3] hover:text-[#008bc7] px-2.5 py-1.5 rounded-lg hover:bg-sky-50 transition-colors cursor-pointer flex items-center gap-1.5"
+                  >
+                    <CalendarIcon className="w-3.5 h-3.5" />
+                    <span>Schedule</span>
+                  </Link>
+                </div>
 
                 {!isCurrent && branch.is_active && (
                   <button

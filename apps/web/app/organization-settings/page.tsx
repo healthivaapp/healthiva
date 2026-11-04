@@ -23,15 +23,29 @@ import {
   PillIcon,
   CheckCircleIcon,
   AlertTriangleIcon,
+  CalendarIcon,
+  LockIcon,
+  TagIcon,
+  PlusIcon,
+  XIcon,
+  PencilIcon,
 } from '../../components/icons';
+import { ClinicScheduleEditor } from '../../components/settings/clinic-schedule-editor';
+import {
+  ChargeCategoryConfig,
+  DEFAULT_CHARGE_CATEGORIES,
+  RESERVED_CHARGE_CATEGORY_IDS,
+  slugifyCategoryId,
+} from '../../lib/types/charge-category';
 
-type SettingsTab = 'branding' | 'fees' | 'tokens' | 'modules';
+type SettingsTab = 'branding' | 'fees' | 'tokens' | 'modules' | 'scheduling';
 
 function OrganizationSettingsContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const { updateLogoUrl, refreshBranches } = useBranch();
   const isOnboarding = searchParams?.get('onboarding') === 'true';
+  const branchIdParam = searchParams?.get('branchId') || null;
   const initialTab = (searchParams?.get('tab') as SettingsTab) || 'branding';
 
   const [user, setUser] = useState<any>(null);
@@ -62,15 +76,38 @@ function OrganizationSettingsContent() {
   const [followupFee, setFollowupFee] = useState<number>(150);
   const [emergencyFee, setEmergencyFee] = useState<number>(500);
 
+  // Tab 2: Dynamic Charge Categories
+  const [chargeCategories, setChargeCategories] = useState<ChargeCategoryConfig[]>(DEFAULT_CHARGE_CATEGORIES);
+  const [showCatModal, setShowCatModal] = useState<boolean>(false);
+  const [editingCat, setEditingCat] = useState<ChargeCategoryConfig | null>(null);
+  const [catName, setCatName] = useState<string>('');
+  const [catId, setCatId] = useState<string>('');
+  const [catIdManuallyEdited, setCatIdManuallyEdited] = useState<boolean>(false);
+  const [catError, setCatError] = useState<string | null>(null);
+  const [catToDeactivate, setCatToDeactivate] = useState<ChargeCategoryConfig | null>(null);
+  const [savingCategory, setSavingCategory] = useState<boolean>(false);
+
   // Tab 3: Tokens & Queue Rules
   const [tokenStyle, setTokenStyle] = useState<string>('T-###');
   const [resetDaily, setResetDaily] = useState<boolean>(true);
 
-  // Tab 4: Active Clinic Modules
+  // Tab 4: Active Clinic Modules & Commercial Entitlement State
   const [receptionActive, setReceptionActive] = useState<boolean>(true);
   const [billingActive, setBillingActive] = useState<boolean>(true);
   const [whatsappRemindersActive, setWhatsappRemindersActive] = useState<boolean>(true);
   const [pharmacyActive, setPharmacyActive] = useState<boolean>(false);
+  const [entitledModules, setEntitledModules] = useState<{
+    reception: boolean;
+    billing: boolean;
+    whatsapp_reminders: boolean;
+    pharmacy: boolean;
+  }>({
+    reception: true,
+    billing: true,
+    whatsapp_reminders: true,
+    pharmacy: true,
+  });
+  const [planName, setPlanName] = useState<string>('30-Day Full Clinic Trial (Pro)');
 
   // 1. Fetch Current Settings
   const loadSettings = useCallback(async () => {
@@ -126,11 +163,35 @@ function OrganizationSettingsContent() {
           setEmergencyFee(s.workflow.emergencyFeeRupees);
         }
 
+        // Charge Categories
+        if (Array.isArray(s.workflow?.billingChargeCategories)) {
+          setChargeCategories(s.workflow.billingChargeCategories);
+        } else if (Array.isArray(s.workflow?.billing_charge_categories)) {
+          setChargeCategories(s.workflow.billing_charge_categories);
+        } else {
+          setChargeCategories(DEFAULT_CHARGE_CATEGORIES);
+        }
+
         // Tokens
         setTokenStyle(s.workflow?.tokenStyle || 'T-###');
         setResetDaily(s.workflow?.resetDaily !== false);
 
-        // Modules
+        // Entitled Modules from Plan
+        const entitled = data.entitledModules || s.entitledModules;
+        if (entitled && typeof entitled === 'object') {
+          setEntitledModules({
+            reception: entitled.reception !== false,
+            billing: entitled.billing !== false,
+            whatsapp_reminders: entitled.whatsapp_reminders !== false,
+            pharmacy: Boolean(entitled.pharmacy),
+          });
+        }
+        const resolvedPlanName = data.entitlements?.planName || s.entitlements?.planName;
+        if (resolvedPlanName) {
+          setPlanName(resolvedPlanName);
+        }
+
+        // Configured Modules
         setReceptionActive(s.modules?.reception !== false);
         setBillingActive(s.modules?.billing !== false);
         setWhatsappRemindersActive(s.modules?.whatsappReminders !== false);
@@ -237,6 +298,7 @@ function OrganizationSettingsContent() {
           emergencyFeeRupees: Number(emergencyFee) || 0,
           tokenStyle: tokenStyle.trim() || 'T-###',
           resetDaily: resetDaily,
+          billingChargeCategories: chargeCategories,
         },
         brand: {
           logoUrl: logoUrl || null,
@@ -263,6 +325,21 @@ function OrganizationSettingsContent() {
 
       if (!res.ok || data.error) {
         throw new Error(data.error || 'Failed to update settings.');
+      }
+
+      if (data.entitledModules && typeof data.entitledModules === 'object') {
+        setEntitledModules({
+          reception: data.entitledModules.reception !== false,
+          billing: data.entitledModules.billing !== false,
+          whatsapp_reminders: data.entitledModules.whatsapp_reminders !== false,
+          pharmacy: Boolean(data.entitledModules.pharmacy),
+        });
+      }
+      if (data.configuredModules && typeof data.configuredModules === 'object') {
+        setReceptionActive(data.configuredModules.reception !== false);
+        setBillingActive(data.configuredModules.billing !== false);
+        setWhatsappRemindersActive(data.configuredModules.whatsapp_reminders !== false);
+        setPharmacyActive(Boolean(data.configuredModules.pharmacy));
       }
 
       setSuccessMessage('Clinic settings saved successfully!');
@@ -292,6 +369,158 @@ function OrganizationSettingsContent() {
       return [clean.replace('###', '001'), clean.replace('###', '002'), clean.replace('###', '003')];
     }
     return [`${clean}1`, `${clean}2`, `${clean}3`];
+  };
+
+  // 4. Charge Category Handlers
+  const persistCategories = async (updatedCategories: ChargeCategoryConfig[]) => {
+    try {
+      setSavingCategory(true);
+      setErrorMessage(null);
+
+      const supabase = getSupabaseClient();
+      const { data: { session } } = await supabase.auth.getSession();
+      const token = session?.access_token;
+      if (!token) throw new Error('Session expired. Please log in again.');
+
+      const payload = {
+        organizationId,
+        workflow: {
+          billingChargeCategories: updatedCategories,
+        },
+      };
+
+      const res = await fetch('/api/organization-settings', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(payload),
+      });
+
+      const data = await res.json();
+      if (!res.ok || data.error) {
+        throw new Error(data.error || 'Failed to update charge categories.');
+      }
+
+      setChargeCategories(updatedCategories);
+      setSuccessMessage('Charge categories updated successfully!');
+      return true;
+    } catch (err: any) {
+      console.error('[Category Save Error]:', err);
+      setErrorMessage(err?.message || 'Failed to save charge category.');
+      return false;
+    } finally {
+      setSavingCategory(false);
+    }
+  };
+
+  const handleOpenAddCat = () => {
+    setEditingCat(null);
+    setCatName('');
+    setCatId('');
+    setCatIdManuallyEdited(false);
+    setCatError(null);
+    setShowCatModal(true);
+  };
+
+  const handleOpenEditCat = (cat: ChargeCategoryConfig) => {
+    setEditingCat(cat);
+    setCatName(cat.label);
+    setCatId(cat.id);
+    setCatIdManuallyEdited(true);
+    setCatError(null);
+    setShowCatModal(true);
+  };
+
+  const handleNameChange = (val: string) => {
+    setCatName(val);
+    if (!editingCat && !catIdManuallyEdited) {
+      setCatId(slugifyCategoryId(val));
+    }
+  };
+
+  const handleSaveCategoryModal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setCatError(null);
+
+    const trimmedLabel = catName.trim();
+    if (!trimmedLabel) {
+      setCatError('Category name cannot be empty.');
+      return;
+    }
+    if (trimmedLabel.length > 80) {
+      setCatError('Category name cannot exceed 80 characters.');
+      return;
+    }
+
+    const trimmedId = (editingCat ? editingCat.id : catId).trim().toLowerCase();
+    if (!/^[a-z0-9_]{2,40}$/.test(trimmedId)) {
+      setCatError('Category ID must be 2-40 characters (lowercase letters, numbers, and underscores).');
+      return;
+    }
+
+    if (!editingCat && RESERVED_CHARGE_CATEGORY_IDS.has(trimmedId)) {
+      setCatError(`Category ID "${trimmedId}" is reserved by the system.`);
+      return;
+    }
+
+    // Check duplicate ID
+    if (!editingCat && chargeCategories.some((c) => c.id.toLowerCase() === trimmedId)) {
+      setCatError(`A category with ID "${trimmedId}" already exists.`);
+      return;
+    }
+
+    // Check duplicate label (case-insensitive)
+    const duplicateLabel = chargeCategories.some(
+      (c) => c.label.toLowerCase() === trimmedLabel.toLowerCase() && (!editingCat || c.id !== editingCat.id)
+    );
+    if (duplicateLabel) {
+      setCatError(`A category named "${trimmedLabel}" already exists.`);
+      return;
+    }
+
+    let nextCategories: ChargeCategoryConfig[];
+    if (editingCat) {
+      nextCategories = chargeCategories.map((c) =>
+        c.id === editingCat.id ? { ...c, label: trimmedLabel } : c
+      );
+    } else {
+      const newCat: ChargeCategoryConfig = {
+        id: trimmedId,
+        label: trimmedLabel,
+        is_active: true,
+        is_default: false,
+      };
+      nextCategories = [...chargeCategories, newCat];
+    }
+
+    const success = await persistCategories(nextCategories);
+    if (success) {
+      setShowCatModal(false);
+    }
+  };
+
+  const handleToggleCategoryActive = async (cat: ChargeCategoryConfig) => {
+    if (cat.is_active) {
+      setCatToDeactivate(cat);
+    } else {
+      const nextCategories = chargeCategories.map((c) =>
+        c.id === cat.id ? { ...c, is_active: true } : c
+      );
+      await persistCategories(nextCategories);
+    }
+  };
+
+  const handleConfirmDeactivate = async () => {
+    if (!catToDeactivate) return;
+    const nextCategories = chargeCategories.map((c) =>
+      c.id === catToDeactivate.id ? { ...c, is_active: false } : c
+    );
+    const success = await persistCategories(nextCategories);
+    if (success) {
+      setCatToDeactivate(null);
+    }
   };
 
   if (loading) {
@@ -472,6 +701,18 @@ function OrganizationSettingsContent() {
           >
             <BoxesIcon className="w-4 h-4" />
             <span>Active Modules</span>
+          </button>
+
+          <button
+            onClick={() => setActiveTab('scheduling')}
+            className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold transition-all cursor-pointer ${
+              activeTab === 'scheduling'
+                ? 'bg-[#009fe3] text-white shadow-xs'
+                : 'bg-white text-slate-600 hover:text-slate-900 border border-slate-200/80 hover:bg-slate-50'
+            }`}
+          >
+            <CalendarIcon className="w-4 h-4" />
+            <span>OPD Scheduling & Working Hours</span>
           </button>
         </div>
 
@@ -730,6 +971,123 @@ function OrganizationSettingsContent() {
                 </button>
               </div>
             </div>
+
+            {/* Charge Categories Management Card */}
+            <div className="bg-white rounded-2xl border border-slate-200/80 p-6 sm:p-8 space-y-6">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <TagIcon className="w-5 h-5 text-[#009fe3]" />
+                    <h2 className="text-lg font-bold text-slate-800">Additional Charge Categories</h2>
+                  </div>
+                  <p className="text-xs text-slate-500 mt-1">
+                    Manage categories available when adding procedures, tests, or supplies in the Charges modal.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleOpenAddCat}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#009fe3] hover:bg-[#008bc7] text-white text-xs font-bold rounded-xl transition-colors cursor-pointer shrink-0 shadow-2xs"
+                >
+                  <PlusIcon className="w-4 h-4" />
+                  <span>Add Category</span>
+                </button>
+              </div>
+
+              {/* Categories Table / List */}
+              <div className="border border-slate-200 rounded-xl overflow-hidden divide-y divide-slate-100 bg-white">
+                <div className="bg-slate-50/80 px-4 py-3 grid grid-cols-12 text-[11px] font-bold text-slate-500 uppercase tracking-wider">
+                  <div className="col-span-5 sm:col-span-4">Category Name</div>
+                  <div className="col-span-4 sm:col-span-3">Identifier</div>
+                  <div className="col-span-3 sm:col-span-2 text-center">Status</div>
+                  <div className="hidden sm:block sm:col-span-3 text-right">Actions</div>
+                </div>
+
+                {chargeCategories.length === 0 ? (
+                  <div className="p-8 text-center text-xs text-slate-400">
+                    No charge categories configured. Click "+ Add Category" to create one.
+                  </div>
+                ) : (
+                  chargeCategories.map((cat) => (
+                    <div
+                      key={cat.id}
+                      className={`px-4 py-3.5 grid grid-cols-12 items-center gap-2 transition-colors ${
+                        cat.is_active ? 'hover:bg-slate-50/50' : 'bg-slate-50/40 opacity-75'
+                      }`}
+                    >
+                      {/* Name & Default Badge */}
+                      <div className="col-span-5 sm:col-span-4 flex items-center gap-2 min-w-0">
+                        <span className={`text-xs font-bold truncate ${cat.is_active ? 'text-slate-800' : 'text-slate-500 line-through'}`}>
+                          {cat.label}
+                        </span>
+                        {cat.is_default && (
+                          <span className="shrink-0 px-1.5 py-0.5 rounded text-[10px] font-medium bg-slate-100 text-slate-600 border border-slate-200">
+                            Default
+                          </span>
+                        )}
+                      </div>
+
+                      {/* Identifier */}
+                      <div className="col-span-4 sm:col-span-3 truncate">
+                        <span className="font-mono text-[11px] bg-slate-100/90 text-slate-600 px-2 py-0.5 rounded border border-slate-200 truncate inline-block max-w-full">
+                          {cat.id}
+                        </span>
+                      </div>
+
+                      {/* Status */}
+                      <div className="col-span-3 sm:col-span-2 flex justify-center">
+                        {cat.is_active ? (
+                          <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                            Active
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-slate-500 border border-slate-200">
+                            Archived
+                          </span>
+                        )}
+                      </div>
+
+                      {/* Actions */}
+                      <div className="col-span-12 sm:col-span-3 flex items-center justify-end gap-2 pt-2 sm:pt-0 border-t sm:border-t-0 border-slate-100">
+                        <button
+                          type="button"
+                          onClick={() => handleOpenEditCat(cat)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-slate-600 hover:text-slate-900 bg-white hover:bg-slate-50 border border-slate-200 rounded-lg transition-colors cursor-pointer"
+                        >
+                          <PencilIcon className="w-3 h-3 text-slate-400" />
+                          <span>Edit</span>
+                        </button>
+
+                        {cat.is_active ? (
+                          <button
+                            type="button"
+                            onClick={() => handleToggleCategoryActive(cat)}
+                            className="px-2.5 py-1 text-[11px] font-semibold text-amber-700 hover:text-amber-800 bg-amber-50 hover:bg-amber-100/80 border border-amber-200 rounded-lg transition-colors cursor-pointer"
+                          >
+                            Deactivate
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => handleToggleCategoryActive(cat)}
+                            className="px-2.5 py-1 text-[11px] font-semibold text-emerald-700 hover:text-emerald-800 bg-emerald-50 hover:bg-emerald-100/80 border border-emerald-200 rounded-lg transition-colors cursor-pointer"
+                          >
+                            Activate
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+
+              <div className="flex items-start gap-2.5 p-3.5 rounded-xl bg-slate-50 border border-slate-200/70 text-xs text-slate-500">
+                <LightbulbIcon className="w-4 h-4 text-sky-500 shrink-0 mt-0.5" />
+                <span>
+                  <strong>Safe Archival:</strong> Deactivating a category hides it from the reception Charges modal for future entries. All existing invoices, receipts, and reports retain their historical category unchanged.
+                </span>
+              </div>
+            </div>
           </div>
         )}
 
@@ -824,11 +1182,16 @@ function OrganizationSettingsContent() {
         {activeTab === 'modules' && (
           <div className="max-w-3xl space-y-6">
             <div className="bg-white rounded-2xl border border-slate-200/80 p-6 sm:p-8 space-y-6">
-              <div>
-                <h2 className="text-lg font-bold text-slate-800">Active Clinic System Modules</h2>
-                <p className="text-xs text-slate-500 mt-1">
-                  Enable or disable specific features based on your clinic's daily workflow.
-                </p>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-lg font-bold text-slate-800">Active Clinic System Modules</h2>
+                  <p className="text-xs text-slate-500 mt-1">
+                    Enable or disable specific features based on your clinic&apos;s daily workflow. Effective module availability requires both plan entitlement and clinic activation.
+                  </p>
+                </div>
+                <span className="px-3 py-1 rounded-full text-[11px] font-bold bg-sky-50 text-[#009fe3] border border-sky-200/80">
+                  Plan: {planName}
+                </span>
               </div>
 
               <div className="space-y-4">
@@ -839,7 +1202,23 @@ function OrganizationSettingsContent() {
                       <ClipboardListIcon className="w-5 h-5" />
                     </div>
                     <div>
-                      <div className="text-sm font-bold text-slate-800">Reception & Patient Registration</div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="text-sm font-bold text-slate-800">Reception & Patient Registration</div>
+                        {!entitledModules.reception ? (
+                          <span className="inline-flex items-center gap-1 text-[10px] font-bold bg-slate-100 text-slate-600 px-2 py-0.5 rounded border border-slate-200">
+                            <LockIcon className="w-3 h-3 text-slate-500" />
+                            <span>Not included in current plan</span>
+                          </span>
+                        ) : receptionActive ? (
+                          <span className="text-[10px] font-bold bg-emerald-50 text-emerald-700 px-2 py-0.5 rounded border border-emerald-200">
+                            ✓ Enabled
+                          </span>
+                        ) : (
+                          <span className="text-[10px] font-bold bg-slate-100 text-slate-600 px-2 py-0.5 rounded border border-slate-200">
+                            Disabled by Clinic
+                          </span>
+                        )}
+                      </div>
                       <div className="text-xs text-slate-500 mt-0.5">
                         New patient onboarding, quick search by mobile number, and daily queue management.
                       </div>
@@ -847,14 +1226,19 @@ function OrganizationSettingsContent() {
                   </div>
                   <button
                     type="button"
-                    onClick={() => setReceptionActive(!receptionActive)}
-                    className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
-                      receptionActive ? 'bg-[#009fe3]' : 'bg-slate-300'
+                    disabled={!entitledModules.reception}
+                    onClick={() => entitledModules.reception && setReceptionActive(!receptionActive)}
+                    className={`relative inline-flex h-6 w-11 shrink-0 rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
+                      !entitledModules.reception
+                        ? 'bg-slate-200 cursor-not-allowed opacity-60'
+                        : receptionActive
+                        ? 'bg-[#009fe3] cursor-pointer'
+                        : 'bg-slate-300 cursor-pointer'
                     }`}
                   >
                     <span
                       className={`inline-block h-5 w-5 transform rounded-full bg-white shadow-md transition duration-200 ease-in-out ${
-                        receptionActive ? 'translate-x-5' : 'translate-x-0'
+                        entitledModules.reception && receptionActive ? 'translate-x-5' : 'translate-x-0'
                       }`}
                     />
                   </button>
@@ -867,7 +1251,23 @@ function OrganizationSettingsContent() {
                       <CreditCardIcon className="w-5 h-5" />
                     </div>
                     <div>
-                      <div className="text-sm font-bold text-slate-800">Billing & Receipts Module</div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="text-sm font-bold text-slate-800">Billing & Receipts Module</div>
+                        {!entitledModules.billing ? (
+                          <span className="inline-flex items-center gap-1 text-[10px] font-bold bg-slate-100 text-slate-600 px-2 py-0.5 rounded border border-slate-200">
+                            <LockIcon className="w-3 h-3 text-slate-500" />
+                            <span>Not included in current plan</span>
+                          </span>
+                        ) : billingActive ? (
+                          <span className="text-[10px] font-bold bg-emerald-50 text-emerald-700 px-2 py-0.5 rounded border border-emerald-200">
+                            ✓ Enabled
+                          </span>
+                        ) : (
+                          <span className="text-[10px] font-bold bg-slate-100 text-slate-600 px-2 py-0.5 rounded border border-slate-200">
+                            Disabled by Clinic
+                          </span>
+                        )}
+                      </div>
                       <div className="text-xs text-slate-500 mt-0.5">
                         1-Click consultation receipt printing, payment methods (Cash/UPI), and revenue logs.
                       </div>
@@ -875,14 +1275,19 @@ function OrganizationSettingsContent() {
                   </div>
                   <button
                     type="button"
-                    onClick={() => setBillingActive(!billingActive)}
-                    className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
-                      billingActive ? 'bg-[#009fe3]' : 'bg-slate-300'
+                    disabled={!entitledModules.billing}
+                    onClick={() => entitledModules.billing && setBillingActive(!billingActive)}
+                    className={`relative inline-flex h-6 w-11 shrink-0 rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
+                      !entitledModules.billing
+                        ? 'bg-slate-200 cursor-not-allowed opacity-60'
+                        : billingActive
+                        ? 'bg-[#009fe3] cursor-pointer'
+                        : 'bg-slate-300 cursor-pointer'
                     }`}
                   >
                     <span
                       className={`inline-block h-5 w-5 transform rounded-full bg-white shadow-md transition duration-200 ease-in-out ${
-                        billingActive ? 'translate-x-5' : 'translate-x-0'
+                        entitledModules.billing && billingActive ? 'translate-x-5' : 'translate-x-0'
                       }`}
                     />
                   </button>
@@ -895,7 +1300,23 @@ function OrganizationSettingsContent() {
                       <MessageSquareIcon className="w-5 h-5" />
                     </div>
                     <div>
-                      <div className="text-sm font-bold text-slate-800">WhatsApp Follow-up Reminders</div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="text-sm font-bold text-slate-800">WhatsApp Follow-up Reminders</div>
+                        {!entitledModules.whatsapp_reminders ? (
+                          <span className="inline-flex items-center gap-1 text-[10px] font-bold bg-slate-100 text-slate-600 px-2 py-0.5 rounded border border-slate-200">
+                            <LockIcon className="w-3 h-3 text-slate-500" />
+                            <span>Not included in current plan</span>
+                          </span>
+                        ) : whatsappRemindersActive ? (
+                          <span className="text-[10px] font-bold bg-emerald-50 text-emerald-700 px-2 py-0.5 rounded border border-emerald-200">
+                            ✓ Enabled
+                          </span>
+                        ) : (
+                          <span className="text-[10px] font-bold bg-slate-100 text-slate-600 px-2 py-0.5 rounded border border-slate-200">
+                            Disabled by Clinic
+                          </span>
+                        )}
+                      </div>
                       <div className="text-xs text-slate-500 mt-0.5">
                         Automated WhatsApp messages sent to patients for OPD appointments and prescribed follow-ups.
                       </div>
@@ -903,14 +1324,24 @@ function OrganizationSettingsContent() {
                   </div>
                   <button
                     type="button"
-                    onClick={() => setWhatsappRemindersActive(!whatsappRemindersActive)}
-                    className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
-                      whatsappRemindersActive ? 'bg-[#009fe3]' : 'bg-slate-300'
+                    disabled={!entitledModules.whatsapp_reminders}
+                    onClick={() =>
+                      entitledModules.whatsapp_reminders &&
+                      setWhatsappRemindersActive(!whatsappRemindersActive)
+                    }
+                    className={`relative inline-flex h-6 w-11 shrink-0 rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
+                      !entitledModules.whatsapp_reminders
+                        ? 'bg-slate-200 cursor-not-allowed opacity-60'
+                        : whatsappRemindersActive
+                        ? 'bg-[#009fe3] cursor-pointer'
+                        : 'bg-slate-300 cursor-pointer'
                     }`}
                   >
                     <span
                       className={`inline-block h-5 w-5 transform rounded-full bg-white shadow-md transition duration-200 ease-in-out ${
-                        whatsappRemindersActive ? 'translate-x-5' : 'translate-x-0'
+                        entitledModules.whatsapp_reminders && whatsappRemindersActive
+                          ? 'translate-x-5'
+                          : 'translate-x-0'
                       }`}
                     />
                   </button>
@@ -923,11 +1354,25 @@ function OrganizationSettingsContent() {
                       <PillIcon className="w-5 h-5" />
                     </div>
                     <div>
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <div className="text-sm font-bold text-slate-800">In-house Pharmacy Counter</div>
                         <span className="text-[10px] font-bold bg-amber-50 text-amber-700 px-1.5 py-0.5 rounded border border-amber-200">
                           Optional
                         </span>
+                        {!entitledModules.pharmacy ? (
+                          <span className="inline-flex items-center gap-1 text-[10px] font-bold bg-slate-100 text-slate-600 px-2 py-0.5 rounded border border-slate-200">
+                            <LockIcon className="w-3 h-3 text-slate-500" />
+                            <span>Not included in current plan</span>
+                          </span>
+                        ) : pharmacyActive ? (
+                          <span className="text-[10px] font-bold bg-emerald-50 text-emerald-700 px-2 py-0.5 rounded border border-emerald-200">
+                            ✓ Enabled
+                          </span>
+                        ) : (
+                          <span className="text-[10px] font-bold bg-slate-100 text-slate-600 px-2 py-0.5 rounded border border-slate-200">
+                            Disabled by Clinic
+                          </span>
+                        )}
                       </div>
                       <div className="text-xs text-slate-500 mt-0.5">
                         Enable <strong>ONLY</strong> if your clinic or hospital operates an internal pharmacy medicine counter.
@@ -936,14 +1381,19 @@ function OrganizationSettingsContent() {
                   </div>
                   <button
                     type="button"
-                    onClick={() => setPharmacyActive(!pharmacyActive)}
-                    className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
-                      pharmacyActive ? 'bg-[#009fe3]' : 'bg-slate-300'
+                    disabled={!entitledModules.pharmacy}
+                    onClick={() => entitledModules.pharmacy && setPharmacyActive(!pharmacyActive)}
+                    className={`relative inline-flex h-6 w-11 shrink-0 rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
+                      !entitledModules.pharmacy
+                        ? 'bg-slate-200 cursor-not-allowed opacity-60'
+                        : pharmacyActive
+                        ? 'bg-[#009fe3] cursor-pointer'
+                        : 'bg-slate-300 cursor-pointer'
                     }`}
                   >
                     <span
                       className={`inline-block h-5 w-5 transform rounded-full bg-white shadow-md transition duration-200 ease-in-out ${
-                        pharmacyActive ? 'translate-x-5' : 'translate-x-0'
+                        entitledModules.pharmacy && pharmacyActive ? 'translate-x-5' : 'translate-x-0'
                       }`}
                     />
                   </button>
@@ -953,41 +1403,203 @@ function OrganizationSettingsContent() {
           </div>
         )}
 
-        {/* Global Bottom Actions */}
-        <div className="mt-10 pt-6 border-t border-slate-200 flex flex-wrap items-center justify-between gap-4">
-          <div className="text-xs text-slate-400">
-            Healthiva Clinic Systems · All changes saved securely.
-          </div>
+        {/* Tab 5: OPD Scheduling & Working Hours */}
+        {activeTab === 'scheduling' && (
+          <ClinicScheduleEditor
+            initialBranchId={branchIdParam}
+            onSaved={() => {
+              refreshBranches();
+            }}
+          />
+        )}
 
-          <div className="flex items-center gap-3">
-            <Link
-              href="/dashboard"
-              className="text-xs font-bold text-slate-600 hover:text-slate-900 border border-slate-200 px-4 py-2.5 rounded-xl transition-colors cursor-pointer"
-            >
-              {isOnboarding ? 'Skip to Dashboard' : 'Cancel'}
-            </Link>
+        {/* Global Bottom Actions (for Tabs 1-4) */}
+        {activeTab !== 'scheduling' && (
+          <div className="mt-10 pt-6 border-t border-slate-200 flex flex-wrap items-center justify-between gap-4">
+            <div className="text-xs text-slate-400">
+              Healthiva Clinic Systems · All changes saved securely.
+            </div>
 
-            <button
-              onClick={() => handleSaveSettings(isOnboarding)}
-              disabled={saving}
-              className="bg-[#009fe3] hover:bg-[#008bc7] text-white text-xs sm:text-sm font-bold px-6 py-2.5 rounded-xl transition-colors flex items-center gap-2 cursor-pointer shadow-none"
-            >
-              {saving ? (
-                <>
-                  <svg className="animate-spin h-4 w-4 text-white" viewBox="0 0 24 24" fill="none">
-                    <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-                    <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z" />
-                  </svg>
-                  <span>Saving Settings...</span>
-                </>
-              ) : isOnboarding ? (
-                'Save Settings & Enter Dashboard →'
-              ) : (
-                'Save All Settings'
-              )}
-            </button>
+            <div className="flex items-center gap-3">
+              <Link
+                href="/dashboard"
+                className="text-xs font-bold text-slate-600 hover:text-slate-900 border border-slate-200 px-4 py-2.5 rounded-xl transition-colors cursor-pointer"
+              >
+                {isOnboarding ? 'Skip to Dashboard' : 'Cancel'}
+              </Link>
+
+              <button
+                onClick={() => handleSaveSettings(isOnboarding)}
+                disabled={saving}
+                className="bg-[#009fe3] hover:bg-[#008bc7] text-white text-xs sm:text-sm font-bold px-6 py-2.5 rounded-xl transition-colors flex items-center gap-2 cursor-pointer shadow-none"
+              >
+                {saving ? (
+                  <>
+                    <svg className="animate-spin h-4 w-4 text-white" viewBox="0 0 24 24" fill="none">
+                      <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
+                      <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z" />
+                    </svg>
+                    <span>Saving Settings...</span>
+                  </>
+                ) : isOnboarding ? (
+                  'Save Settings & Enter Dashboard →'
+                ) : (
+                  'Save All Settings'
+                )}
+              </button>
+            </div>
           </div>
-        </div>
+        )}
+
+        {/* Add / Edit Category Modal */}
+        {showCatModal && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-xs">
+            <div className="bg-white rounded-2xl border border-slate-200 shadow-xl max-w-md w-full overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+              <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <TagIcon className="w-4 h-4 text-[#009fe3]" />
+                  <h3 className="text-sm font-bold text-slate-800">
+                    {editingCat ? 'Edit Category Label' : 'Add New Charge Category'}
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowCatModal(false)}
+                  className="text-slate-400 hover:text-slate-600 p-1 rounded-lg hover:bg-slate-100 transition-colors cursor-pointer"
+                >
+                  <XIcon className="w-4 h-4" />
+                </button>
+              </div>
+
+              <form onSubmit={handleSaveCategoryModal} className="p-6 space-y-4">
+                {catError && (
+                  <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-700 flex items-start gap-2">
+                    <AlertTriangleIcon className="w-4 h-4 shrink-0 mt-0.5 text-rose-500" />
+                    <span>{catError}</span>
+                  </div>
+                )}
+
+                {/* Name input */}
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    Category Name <span className="text-rose-500">*</span>
+                  </label>
+                  <input
+                    type="text"
+                    value={catName}
+                    onChange={(e) => handleNameChange(e.target.value)}
+                    placeholder="e.g. Dressing, Nebulization, ECG"
+                    maxLength={80}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 focus:border-[#009fe3] focus:ring-2 focus:ring-[#009fe3]/20 text-xs sm:text-sm text-slate-900 outline-none transition-all"
+                    autoFocus
+                  />
+                  <p className="text-[11px] text-slate-400 mt-1">
+                    Display name shown in the Charges dropdown (1-80 characters).
+                  </p>
+                </div>
+
+                {/* Identifier / Slug */}
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    System Identifier (Slug) <span className="text-rose-500">*</span>
+                  </label>
+                  <input
+                    type="text"
+                    value={editingCat ? editingCat.id : catId}
+                    onChange={(e) => {
+                      setCatIdManuallyEdited(true);
+                      setCatId(e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, ''));
+                    }}
+                    disabled={Boolean(editingCat)}
+                    placeholder="e.g. dressing, nebulization"
+                    maxLength={40}
+                    className={`w-full px-3.5 py-2.5 rounded-xl border text-xs sm:text-sm font-mono outline-none transition-all ${
+                      editingCat
+                        ? 'bg-slate-100 text-slate-500 border-slate-200 cursor-not-allowed'
+                        : 'border-slate-200 focus:border-[#009fe3] focus:ring-2 focus:ring-[#009fe3]/20 text-slate-900'
+                    }`}
+                  />
+                  <p className="text-[11px] text-slate-400 mt-1">
+                    {editingCat
+                      ? 'Identifier cannot be modified after creation to preserve historical billing integrity.'
+                      : '2-40 characters. Lowercase letters, numbers, and underscores only.'}
+                  </p>
+                </div>
+
+                <div className="pt-3 border-t border-slate-100 flex items-center justify-end gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setShowCatModal(false)}
+                    className="px-4 py-2 text-xs font-bold text-slate-600 hover:text-slate-800 rounded-xl hover:bg-slate-100 border border-slate-200 transition-colors cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingCategory}
+                    className="px-5 py-2 text-xs font-bold text-white bg-[#009fe3] hover:bg-[#008bc7] rounded-xl transition-colors cursor-pointer flex items-center gap-1.5"
+                  >
+                    {savingCategory ? (
+                      <>
+                        <svg className="animate-spin h-3.5 w-3.5 text-white" viewBox="0 0 24 24" fill="none">
+                          <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
+                          <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z" />
+                        </svg>
+                        <span>Saving...</span>
+                      </>
+                    ) : editingCat ? (
+                      'Update Label'
+                    ) : (
+                      'Save Category'
+                    )}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        )}
+
+        {/* Deactivate Confirmation Modal */}
+        {catToDeactivate && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-xs">
+            <div className="bg-white rounded-2xl border border-slate-200 shadow-xl max-w-md w-full overflow-hidden animate-in fade-in zoom-in-95 duration-150 p-6 space-y-4">
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-full bg-amber-50 border border-amber-200 flex items-center justify-center shrink-0">
+                  <AlertTriangleIcon className="w-5 h-5 text-amber-600" />
+                </div>
+                <div className="flex-1">
+                  <h3 className="text-sm font-bold text-slate-800">
+                    Deactivate "{catToDeactivate.label}"?
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-1.5 leading-relaxed">
+                    This category will no longer appear in the Add Charges dropdown when billing patients.
+                  </p>
+                  <div className="mt-3 p-3 rounded-xl bg-slate-50 border border-slate-200 text-[11px] text-slate-600">
+                    <strong>Safe Archival Guarantee:</strong> Historical invoices and receipts that used this category remain 100% valid and untouched. You can re-activate this category at any time.
+                  </div>
+                </div>
+              </div>
+
+              <div className="pt-2 flex items-center justify-end gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setCatToDeactivate(null)}
+                  className="px-4 py-2 text-xs font-bold text-slate-600 hover:text-slate-800 rounded-xl hover:bg-slate-100 border border-slate-200 transition-colors cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={handleConfirmDeactivate}
+                  disabled={savingCategory}
+                  className="px-4 py-2 text-xs font-bold text-amber-700 hover:text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-xl transition-colors cursor-pointer"
+                >
+                  {savingCategory ? 'Deactivating...' : 'Confirm Deactivation'}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </SettingsLayout>
     );
 }

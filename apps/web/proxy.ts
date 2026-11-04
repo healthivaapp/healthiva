@@ -10,7 +10,8 @@ export function proxy(request: NextRequest) {
   if (
     pathname.startsWith('/dashboard') ||
     pathname.startsWith('/doctor') ||
-    pathname.startsWith('/pharmacy')
+    pathname.startsWith('/pharmacy') ||
+    pathname.startsWith('/reception')
   ) {
     response.headers.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0');
     response.headers.set('Pragma', 'no-cache');
@@ -27,5 +28,6 @@ export const config = {
     '/dashboard/:path*',
     '/doctor/:path*',
     '/pharmacy/:path*',
+    '/reception/:path*',
   ],
 };

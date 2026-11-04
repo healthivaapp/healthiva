@@ -39,7 +39,15 @@ export default function LoginPage() {
         if (user) {
           const supabase = getSupabaseClient();
           const { data: { session } } = await supabase.auth.getSession();
-          let targetRoute = '/dashboard';
+          const cachedRole = (typeof window !== 'undefined' ? localStorage.getItem('healthiva_user_role') : '') || '';
+          let targetRoute = cachedRole === 'receptionist'
+            ? '/reception'
+            : cachedRole === 'pharmacist'
+            ? '/pharmacy'
+            : cachedRole === 'doctor'
+            ? '/doctor'
+            : '/dashboard';
+
           if (session?.access_token) {
             try {
               const roleRes = await fetch('/api/branches', {
@@ -47,6 +55,9 @@ export default function LoginPage() {
               });
               const roleData = await roleRes.json();
               const resolvedRole = (roleData.userRole || '').toLowerCase();
+              if (resolvedRole && typeof window !== 'undefined') {
+                localStorage.setItem('healthiva_user_role', resolvedRole);
+              }
               if (!roleData.isOwner) {
                 if (resolvedRole === 'receptionist') {
                   targetRoute = '/reception';
@@ -105,7 +116,15 @@ export default function LoginPage() {
         }
 
         // Determine role-based route by querying actual membership role & authority
-        let targetRoute = '/dashboard';
+        const cachedLoginRole = (typeof window !== 'undefined' ? localStorage.getItem('healthiva_user_role') : '') || '';
+        let targetRoute = cachedLoginRole === 'receptionist'
+          ? '/reception'
+          : cachedLoginRole === 'pharmacist'
+          ? '/pharmacy'
+          : cachedLoginRole === 'doctor'
+          ? '/doctor'
+          : '/dashboard';
+
         try {
           const supabase = getSupabaseClient();
           const { data: { session } } = await supabase.auth.getSession();
@@ -115,6 +134,9 @@ export default function LoginPage() {
             });
             const roleData = await roleRes.json();
             const resolvedRole = (roleData.userRole || '').toLowerCase();
+            if (resolvedRole && typeof window !== 'undefined') {
+              localStorage.setItem('healthiva_user_role', resolvedRole);
+            }
             if (!roleData.isOwner) {
               if (resolvedRole === 'receptionist') {
                 targetRoute = '/reception';

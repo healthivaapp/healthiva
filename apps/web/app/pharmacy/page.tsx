@@ -4,6 +4,7 @@ import React, { useEffect, useState, useCallback } from 'react';
 import { getCurrentUser, getSupabaseClient } from '@healthiva/supabase';
 import { useRouter } from 'next/navigation';
 import { PortalLayout } from '../../components/portal-layout';
+import { PortalRouteGuard } from '../../components/portal-route-guard';
 import { PharmacyDashboard } from '../../components/dashboards/pharmacy-dashboard';
 import { HealthivaScreenLoader } from '../../components/healthiva-screen-loader';
 
@@ -69,8 +70,10 @@ export default function PharmacyPortalPage() {
   }
 
   return (
-    <PortalLayout user={user} defaultPortal="pharmacy">
-      <PharmacyDashboard user={user} />
-    </PortalLayout>
+    <PortalRouteGuard portal="pharmacy">
+      <PortalLayout user={user} defaultPortal="pharmacy">
+        <PharmacyDashboard user={user} />
+      </PortalLayout>
+    </PortalRouteGuard>
   );
 }
