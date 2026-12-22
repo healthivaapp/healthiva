@@ -45,11 +45,11 @@ const SYSTEM_ROLE_CAPABILITY_CONFIG: Record<
 > = {
   Doctor: {
     core: ['patient.register', 'queue.manage', 'visit.read', 'visit.write', 'visits.sign'],
-    optional: ['billing.collect', 'reports.read'],
+    optional: ['billing.collect', 'reports.read', 'patient.import', 'patient.export'],
   },
   Receptionist: {
     core: ['patient.register', 'queue.manage', 'billing.collect', 'visit.read'],
-    optional: ['billing.refund', 'reports.read'],
+    optional: ['billing.refund', 'reports.read', 'patient.import', 'patient.export'],
   },
   Pharmacist: {
     core: ['pharmacy.dispense', 'visit.read'],
@@ -394,8 +394,8 @@ export default function RolesSettingsPage() {
   // Roles that currently have unsaved changes
   const dirtyRoles = displayRoles.filter(isRoleDirty);
 
-  // Group permissions by category for matrix rows
-  const matrixCategories = PERMISSION_CATEGORIES.filter((cat) => cat.key !== 'administration');
+  // Group permissions by category for matrix rows (keep org.manage & staff.manage Owner-only)
+  const matrixCategories = PERMISSION_CATEGORIES;
 
   return (
     <SettingsLayout
@@ -683,7 +683,10 @@ export default function RolesSettingsPage() {
               <tbody className="divide-y divide-slate-100 text-xs sm:text-sm">
                 {matrixCategories.map((cat) => {
                   const permsInCat = Object.values(MASTER_PERMISSIONS).filter(
-                    (p) => p.category === cat.key
+                    (p) =>
+                      p.category === cat.key &&
+                      p.code !== 'org.manage' &&
+                      p.code !== 'staff.manage'
                   );
                   if (permsInCat.length === 0) return null;
 

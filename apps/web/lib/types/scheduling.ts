@@ -49,6 +49,7 @@ export interface ShiftWindow {
  */
 export interface DaySchedule {
   is_closed: boolean;
+  is_24_hours?: boolean;
   closed_reason?: string;
   shifts: ShiftWindow[];
 }
@@ -72,6 +73,7 @@ export interface ClinicScheduleConfig {
  */
 export interface PartialDaySchedule {
   is_closed?: boolean;
+  is_24_hours?: boolean;
   closed_reason?: string;
   shifts?: ShiftWindow[];
 }

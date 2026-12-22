@@ -242,3 +242,21 @@ export function isSlotOverlappingAppointment(params: {
   // Overlap condition
   return apptStartMs < slotEndMs && apptEndMs > slotStartMs;
 }
+
+/**
+ * Formats waiting duration minutes into a compact human-readable string:
+ * e.g. `25` -> `25m`, `80` -> `1h 20m`, `1530` -> `1d 1h 30m`, `140723` -> `97d 17h 23m`.
+ * Omits zero units (except `0m` when duration is 0).
+ */
+export function formatWaitDuration(minutes: number | null | undefined): string {
+  const safeMin = Math.max(0, Math.round(Number(minutes) || 0));
+  if (safeMin === 0) return '0m';
+  const days = Math.floor(safeMin / 1440);
+  const hours = Math.floor((safeMin % 1440) / 60);
+  const mins = safeMin % 60;
+  const parts: string[] = [];
+  if (days > 0) parts.push(`${days}d`);
+  if (hours > 0) parts.push(`${hours}h`);
+  if (mins > 0) parts.push(`${mins}m`);
+  return parts.join(' ');
+}

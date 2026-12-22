@@ -72,6 +72,19 @@ export async function GET(request: Request) {
         emergencyFeeRupees: typeof workflow.emergency_fee === 'number' ? workflow.emergency_fee / 100 : 500,
         tokenStyle: workflow.token_style || 'T-###',
         resetDaily: workflow.reset_daily !== false,
+        noShowGraceMinutes:
+          typeof workflow.no_show_grace_minutes === 'number'
+            ? workflow.no_show_grace_minutes
+            : 30,
+        autoNoShowEnabled: workflow.auto_no_show_enabled !== false,
+        waitWarningMinutes:
+          typeof workflow.wait_warning_minutes === 'number'
+            ? workflow.wait_warning_minutes
+            : 20,
+        waitHighMinutes:
+          typeof workflow.wait_high_minutes === 'number'
+            ? workflow.wait_high_minutes
+            : 45,
         scheduling: workflow.scheduling || DEFAULT_CLINIC_SCHEDULE,
         branchSchedules: workflow.branch_schedules || {},
         slotDurationMinutes: workflow.slot_duration_minutes || workflow.scheduling?.slot_duration_minutes || 15,
@@ -172,6 +185,23 @@ export async function POST(request: Request) {
     const existingWorkflow = (existing?.workflow_json as any) || {};
     const existingOverrides = existingWorkflow.role_overrides;
 
+    const rawGrace = Number(workflow.noShowGraceMinutes ?? existingWorkflow.no_show_grace_minutes ?? 30);
+    const no_show_grace_minutes = Number.isFinite(rawGrace)
+      ? Math.min(240, Math.max(0, Math.round(rawGrace)))
+      : 30;
+    const auto_no_show_enabled =
+      workflow.autoNoShowEnabled !== undefined
+        ? Boolean(workflow.autoNoShowEnabled)
+        : existingWorkflow.auto_no_show_enabled !== false;
+    const rawWaitWarn = Number(workflow.waitWarningMinutes ?? existingWorkflow.wait_warning_minutes ?? 20);
+    const wait_warning_minutes = Number.isFinite(rawWaitWarn)
+      ? Math.min(120, Math.max(5, Math.round(rawWaitWarn)))
+      : 20;
+    const rawWaitHigh = Number(workflow.waitHighMinutes ?? existingWorkflow.wait_high_minutes ?? 45);
+    const wait_high_minutes = Number.isFinite(rawWaitHigh)
+      ? Math.min(240, Math.max(wait_warning_minutes, Math.round(rawWaitHigh)))
+      : Math.max(wait_warning_minutes, 45);
+
     // Check optional scheduling payload
     const incomingScheduling = workflow.scheduling || body.scheduling;
     let validatedScheduling = existingWorkflow.scheduling;
@@ -227,6 +257,10 @@ export async function POST(request: Request) {
         emergency_fee,
         token_style,
         reset_daily,
+        no_show_grace_minutes,
+        auto_no_show_enabled,
+        wait_warning_minutes,
+        wait_high_minutes,
         ...(validatedScheduling ? { scheduling: validatedScheduling } : {}),
         ...(slotDurationMinutes ? { slot_duration_minutes: slotDurationMinutes } : {}),
         ...(appointmentDurationMinutes ? { appointment_duration_minutes: appointmentDurationMinutes } : {}),

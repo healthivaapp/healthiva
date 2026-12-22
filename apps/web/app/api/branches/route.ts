@@ -33,43 +33,26 @@ export async function GET(request: Request) {
     }
 
     const {
-      client,
       isOwner,
       userRole,
       userPermissions,
       organizationId,
       organizationName,
-      membership,
+      clinics,
+      scopedClinicIds,
     } = authResult;
 
-    const { data: branches, error: fetchError } = await client
-      .from('clinics')
-      .select('*')
-      .eq('organization_id', organizationId)
-      .order('created_at', { ascending: true });
-
-    if (fetchError) {
-      return NextResponse.json({ error: getFriendlyErrorMessage(fetchError) }, { status: 400 });
-    }
-
-    let scopedBranches = branches || [];
+    let scopedBranches = clinics || [];
     // If not owner, filter by membership_clinic_scopes if defined
-    if (!isOwner && membership?.id) {
-      const { data: scopes } = await client
-        .from('membership_clinic_scopes')
-        .select('clinic_id')
-        .eq('membership_id', membership.id);
-
-      if (scopes && scopes.length > 0) {
-        const allowedIds = new Set(scopes.map((s: any) => s.clinic_id));
-        scopedBranches = scopedBranches.filter((b: any) => allowedIds.has(b.id));
-      }
+    if (!isOwner && scopedClinicIds && scopedClinicIds.length > 0) {
+      const allowedIds = new Set(scopedClinicIds);
+      scopedBranches = scopedBranches.filter((b) => allowedIds.has(b.id));
     }
 
     return NextResponse.json({
       success: true,
       branches: scopedBranches,
-      allBranches: branches || [],
+      allBranches: clinics || [],
       isOwner,
       isPrimaryOwner: authResult.isPrimaryOwner,
       isAdministrator: authResult.isAdministrator,
@@ -88,7 +71,7 @@ export async function GET(request: Request) {
       limits: authResult.entitlements.limits,
       organizationId,
       organizationName,
-      defaultClinicId: membership?.default_clinic_id || null,
+      defaultClinicId: authResult.membership?.default_clinic_id || null,
       logoUrl: authResult.logoUrl,
       profile: authResult.profile,
       specialty: authResult.specialty,

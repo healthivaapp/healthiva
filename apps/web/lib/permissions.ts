@@ -2,10 +2,12 @@
  * Healthiva Core Permissions & Role-Based Access Control (RBAC) System
  * Source of Truth: Healthiva Staff Scoping & RBAC Blueprint
  * 
- * Strict 11-key Canonical Foundation:
+ * Strict 13-key Canonical Foundation:
  * - org.manage
  * - staff.manage
  * - patient.register
+ * - patient.import
+ * - patient.export
  * - queue.manage
  * - visit.read
  * - visit.write
@@ -20,6 +22,8 @@ export type PermissionCode =
   | 'org.manage'
   | 'staff.manage'
   | 'patient.register'
+  | 'patient.import'
+  | 'patient.export'
   | 'queue.manage'
   | 'visit.read'
   | 'visit.write'
@@ -33,6 +37,8 @@ export const ALL_PERMISSIONS: readonly PermissionCode[] = [
   'org.manage',
   'staff.manage',
   'patient.register',
+  'patient.import',
+  'patient.export',
   'queue.manage',
   'visit.read',
   'visit.write',
@@ -41,6 +47,15 @@ export const ALL_PERMISSIONS: readonly PermissionCode[] = [
   'billing.refund',
   'pharmacy.dispense',
   'reports.read',
+] as const;
+
+/**
+ * Canonical permissions granting access to the Receptionist Dashboard & Patients Directory
+ */
+export const RECEPTION_DASHBOARD_PERMISSIONS: readonly PermissionCode[] = [
+  'patient.register',
+  'queue.manage',
+  'billing.collect',
 ] as const;
 
 export interface PermissionDefinition {
@@ -175,6 +190,20 @@ export const MASTER_PERMISSIONS: Record<PermissionCode, PermissionDefinition> = 
     category: 'administration',
     highRisk: true,
   },
+  'patient.import': {
+    code: 'patient.import',
+    title: 'Import Patients',
+    desc: 'Upload, validate, and bulk import patient records via Excel (.xlsx) files.',
+    category: 'administration',
+    highRisk: true,
+  },
+  'patient.export': {
+    code: 'patient.export',
+    title: 'Export Patients',
+    desc: 'Export patient directory records and dynamic form fields to Excel (.xlsx) files.',
+    category: 'administration',
+    highRisk: true,
+  },
 };
 
 /**
@@ -251,10 +280,15 @@ export function resolveEffectivePermissions(
 export function hasPermission(
   userPermissions: string[],
   permission: PermissionCode,
-  isOwner: boolean = false
+  isOwner: boolean = false,
+  isPrimaryOwner: boolean = isOwner
 ): boolean {
   if (permission === 'visits.sign') {
     return userPermissions.includes('visits.sign');
+  }
+  if (permission === 'patient.import' || permission === 'patient.export') {
+    if (isPrimaryOwner) return true;
+    return userPermissions.includes(permission);
   }
   if (isOwner) return true;
   return userPermissions.includes(permission);

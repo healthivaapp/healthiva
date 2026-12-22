@@ -1,15 +1,33 @@
 'use client';
 
 import React, { useState, useEffect } from 'react';
+import { usePathname } from 'next/navigation';
 import { PortalSidebar, PortalType } from './portal-sidebar';
 import { PortalTopbar } from './portal-topbar';
 import { useBranch } from '../context/branch-context';
+
+interface PortalHeaderSlotContextValue {
+  leftSlotEl: HTMLDivElement | null;
+  rightBeforeBranchSlotEl: HTMLDivElement | null;
+}
+
+const PortalHeaderSlotContext = React.createContext<PortalHeaderSlotContextValue>({
+  leftSlotEl: null,
+  rightBeforeBranchSlotEl: null,
+});
+
+export function usePortalHeaderSlots() {
+  return React.useContext(PortalHeaderSlotContext);
+}
 
 interface PortalLayoutProps {
   children?: React.ReactNode;
   user?: any;
   defaultPortal?: PortalType;
   renderPortal?: (portal: PortalType) => React.ReactNode;
+  activePath?: string;
+  pageTitle?: string;
+  pageSubtitle?: string;
 }
 
 export function PortalLayout({
@@ -17,8 +35,15 @@ export function PortalLayout({
   user,
   defaultPortal,
   renderPortal,
+  activePath,
+  pageTitle,
+  pageSubtitle,
 }: PortalLayoutProps) {
   const { userRole, mode, isOwner, isSuspended, suspendedReason } = useBranch();
+  const pathname = usePathname();
+  const isReceptionFrontDesk = pathname === '/reception';
+  const [leftSlotEl, setLeftSlotEl] = useState<HTMLDivElement | null>(null);
+  const [rightBeforeBranchSlotEl, setRightBeforeBranchSlotEl] = useState<HTMLDivElement | null>(null);
 
   // Determine portal based on mode or user role
   const resolvePortal = React.useCallback((): PortalType => {
@@ -133,36 +158,64 @@ export function PortalLayout({
     );
   }
 
+  // Resolve title and subtitle from props or route
+  const resolvedTitle =
+    pageTitle ||
+    (activePath === 'patients' ? 'Patients' : undefined);
+  const resolvedSubtitle =
+    pageSubtitle ||
+    (activePath === 'patients'
+      ? 'Manage patient records, registrations, and cross-branch visit history.'
+      : undefined);
+
   return (
-    <div className="min-h-screen bg-[#f8fbfe] font-sans selection:bg-[#009fe3] selection:text-white flex">
+    <div className="h-screen bg-[#f8fbfe] font-sans selection:bg-[#009fe3] selection:text-white flex overflow-hidden">
       {/* Left Navigation Sidebar */}
-      <PortalSidebar portal={activePortal} activePath="dashboard" />
+      <PortalSidebar portal={activePortal} activePath={activePath || 'dashboard'} />
 
       {/* Main Right Area */}
-      <div className="flex-1 flex flex-col min-w-0">
+      <div className="flex-1 flex flex-col min-w-0 h-screen overflow-hidden">
         {/* Top Navbar */}
         <PortalTopbar
           user={user}
           currentPortal={activePortal}
           onSwitchPortal={(p) => setActivePortal(p)}
+          pageTitle={resolvedTitle}
+          pageSubtitle={resolvedSubtitle}
+          leftSlotRef={setLeftSlotEl}
+          rightBeforeBranchSlotRef={setRightBeforeBranchSlotEl}
         />
 
-        {/* Dynamic Portal Body */}
-        <main className="flex-1 p-3.5 sm:p-6 lg:p-8 max-w-[1500px] w-full mx-auto overflow-x-hidden">
-          {renderPortal ? renderPortal(activePortal) : children}
-        </main>
+        {/* Dynamic Portal Body - Independent Scroll Container */}
+        <div
+          id="portal-scroll-container"
+          data-portal-scroll
+          className="flex-1 overflow-y-auto min-h-0 flex flex-col justify-between"
+        >
+          <main
+            className={`flex-1 w-full mx-auto ${
+              isReceptionFrontDesk
+                ? 'p-3 sm:p-4 lg:p-5 max-w-[1600px]'
+                : 'p-3.5 sm:p-6 lg:p-8 max-w-[1500px]'
+            }`}
+          >
+            <PortalHeaderSlotContext.Provider value={{ leftSlotEl, rightBeforeBranchSlotEl }}>
+              {renderPortal ? renderPortal(activePortal) : children}
+            </PortalHeaderSlotContext.Provider>
+          </main>
 
-        {/* Clean Vector Footer */}
-        <footer className="border-t border-slate-200/60 bg-white py-3 px-4 sm:px-8 flex flex-col sm:flex-row items-center justify-between text-xs text-slate-400 font-medium">
-          <div className="flex items-center gap-2">
-            <span className="font-extrabold text-[#042451] tracking-tight">HEALTHIVA</span>
-            <span>·</span>
-            <span>Run Your Clinic Smarter.</span>
-          </div>
-          <div className="text-[11px] text-slate-400 mt-1 sm:mt-0">
-            Smarter Clinics. Healthier Communities.
-          </div>
-        </footer>
+          {/* Clean Vector Footer */}
+          <footer className="border-t border-slate-200/60 bg-white py-3 px-4 sm:px-8 flex flex-col sm:flex-row items-center justify-between text-xs text-slate-400 font-medium shrink-0">
+            <div className="flex items-center gap-2">
+              <span className="font-extrabold text-[#042451] tracking-tight">HEALTHIVA</span>
+              <span>·</span>
+              <span>Run Your Clinic Smarter.</span>
+            </div>
+            <div className="text-[11px] text-slate-400 mt-1 sm:mt-0">
+              Smarter Clinics. Healthier Communities.
+            </div>
+          </footer>
+        </div>
       </div>
     </div>
   );

@@ -7,21 +7,29 @@ import {
   checkInPatient,
   createAppointment,
   createPatient,
-  getReceptionActiveFormSchema,
+  getPatientsDirectory,
   getReceptionFormSchema,
   getReceptionDashboardData,
+  getTokensCheckinsData,
   logAppointmentCall,
+  logEncounterCallNote,
+  markAppointmentNoShow,
+  PatientStatus,
   QueueStatus,
   ReceptionistActorContext,
   rescheduleAppointment,
+  restoreNoShowAppointment,
+  runPatientLifecycleCheck,
   searchPatient,
   updateEncounterQueueStatus,
+  updatePatientStatus,
   VisitType,
 } from '@/lib/services/receptionist-service';
 import {
   checkInWithUpfrontBilling,
   type BillingActorContext,
 } from '@/lib/services/billing-service';
+import { bulkTransitionPatientStatus } from '@/lib/services/patient-bulk-service';
 
 export const dynamic = 'force-dynamic';
 
@@ -36,12 +44,12 @@ const DASHBOARD_READ_PERMISSIONS: PermissionCode[] = [
  * Resolves the complete `ReceptionistActorContext` (including branch scope IDs,
  * clinic timezone, and token style) from a verified `AuthorizeSuccess` result.
  */
-async function buildReceptionistActorContext(
+function buildReceptionistActorContext(
   auth: AuthorizeSuccess
-): Promise<{
+): {
   ctx: ReceptionistActorContext;
   fallbackClinicId: string | null;
-}> {
+} {
   const {
     client,
     user,
@@ -52,64 +60,29 @@ async function buildReceptionistActorContext(
     isOwner,
     isPrimaryOwner,
     canPrescribe,
+    clinics,
+    scopedClinicIds,
+    timezone,
+    workflowJson,
   } = auth;
 
-  const [scopesRes, orgRes, settingsRes, clinicsRes] = await Promise.all([
-    client
-      .from('membership_clinic_scopes')
-      .select('clinic_id')
-      .eq('membership_id', membership.id),
-    client
-      .from('organizations')
-      .select('timezone')
-      .eq('id', organizationId)
-      .maybeSingle(),
-    client
-      .from('organization_settings')
-      .select('workflow_json')
-      .eq('organization_id', organizationId)
-      .maybeSingle(),
-    client
-      .from('clinics')
-      .select('id, code, is_active')
-      .eq('organization_id', organizationId)
-      .order('created_at', { ascending: true }),
-  ]);
-
-  const scopedClinicIds = (scopesRes.data || [])
-    .map((r: any) => String(r.clinic_id || ''))
-    .filter(Boolean);
-
-  const allOrgClinicIds = (clinicsRes.data || [])
-    .map((c: any) => String(c.id || ''))
-    .filter(Boolean);
-
+  const allOrgClinicIds = clinics.map((c) => c.id).filter(Boolean);
   const assignedBranchIds = isOwner ? allOrgClinicIds : scopedClinicIds;
 
-  const activeClinics = (clinicsRes.data || []).filter(
-    (c: any) => c.is_active && (isOwner || scopedClinicIds.includes(c.id))
+  const activeClinics = clinics.filter(
+    (c) => c.is_active && (isOwner || scopedClinicIds.includes(c.id))
   );
 
   const defaultBranch =
     (membership.default_clinic_id &&
-    activeClinics.some((c: any) => c.id === membership.default_clinic_id)
+    activeClinics.some((c) => c.id === membership.default_clinic_id)
       ? membership.default_clinic_id
       : null) ||
-    activeClinics.find((c: any) => c.code === 'MAIN')?.id ||
+    activeClinics.find((c) => c.code === 'MAIN')?.id ||
     activeClinics[0]?.id ||
     assignedBranchIds[0] ||
     null;
 
-  const timezone =
-    typeof (orgRes.data as any)?.timezone === 'string' &&
-    (orgRes.data as any).timezone.trim()
-      ? (orgRes.data as any).timezone.trim()
-      : 'Asia/Kolkata';
-
-  const workflowJson = ((settingsRes.data as any)?.workflow_json || {}) as Record<
-    string,
-    any
-  >;
   const tokenStyle =
     typeof workflowJson.token_style === 'string' && workflowJson.token_style.trim()
       ? workflowJson.token_style.trim()
@@ -166,7 +139,7 @@ export async function GET(request: NextRequest) {
       );
     }
 
-    const { ctx, fallbackClinicId } = await buildReceptionistActorContext(authResult);
+    const { ctx, fallbackClinicId } = buildReceptionistActorContext(authResult);
     const targetClinicId = requestedClinicId || fallbackClinicId;
 
     if (!targetClinicId) {
@@ -181,17 +154,74 @@ export async function GET(request: NextRequest) {
     }
 
     // Mode 1: Fast Patient Search (Mobile / Patient Code / Name)
+    if (mode === 'tokens') {
+      const searchModeRaw = url.searchParams.get('search_mode');
+      const searchMode =
+        searchModeRaw === 'patient_number'
+          ? 'patient_number'
+          : searchModeRaw === 'token'
+          ? 'token'
+          : 'general';
+      const tokensRes = await getTokensCheckinsData({
+        ctx,
+        clinicId: targetClinicId,
+        dateFrom: url.searchParams.get('date_from'),
+        dateTo: url.searchParams.get('date_to'),
+        pendingOnly: url.searchParams.get('pending_only') === 'true',
+        needsReviewOnly: url.searchParams.get('needs_review_only') === 'true',
+        doctorId: url.searchParams.get('doctor_id'),
+        visitType: url.searchParams.get('visit_type'),
+        queueStatus: (url.searchParams.get('queue_status') || 'all') as QueueStatus | 'all',
+        searchMode,
+        q: url.searchParams.get('q'),
+        sortBy: (url.searchParams.get('sort_by') || 'token_seq') as 'token_seq' | 'checked_in_at' | 'waiting_minutes',
+        sortDir: (url.searchParams.get('sort_dir') || 'desc') as 'asc' | 'desc',
+        page: Number(url.searchParams.get('page') || 1),
+        limit: Number(url.searchParams.get('limit') || 50),
+      });
+      return NextResponse.json(tokensRes, { status: tokensRes.status });
+    }
+
     if (mode === 'search') {
       const query = url.searchParams.get('q') ?? url.searchParams.get('query') ?? '';
+      const searchMode =
+        url.searchParams.get('search_mode') === 'patient_number' ? 'patient_number' : 'general';
       const limitParam = Number(url.searchParams.get('limit') || 20);
       const searchRes = await searchPatient({
         ctx,
         clinicId: targetClinicId,
         query,
+        searchMode,
         limit: isNaN(limitParam) ? 20 : limitParam,
       });
 
       return NextResponse.json(searchRes, { status: searchRes.status });
+    }
+
+    // Mode 1b: Dedicated Patients Directory (Organization-wide with status filter, pagination & summary)
+    if (mode === 'patients') {
+      const query = url.searchParams.get('q') ?? url.searchParams.get('query') ?? '';
+      const searchMode =
+        url.searchParams.get('search_mode') === 'patient_number' ? 'patient_number' : 'general';
+      const statusParam = (url.searchParams.get('status') || 'all').trim().toLowerCase() as
+        | PatientStatus
+        | 'all';
+      const pageParam = Number(url.searchParams.get('page') || 1);
+      const pageSizeParam = Number(
+        url.searchParams.get('pageSize') || url.searchParams.get('limit') || 20
+      );
+
+      const dirRes = await getPatientsDirectory({
+        ctx,
+        clinicId: targetClinicId,
+        query,
+        searchMode,
+        status: statusParam,
+        page: pageParam,
+        pageSize: pageSizeParam,
+      });
+
+      return NextResponse.json(dirRes, { status: dirRes.status });
     }
 
     // Mode 2: On-Demand Active or Historical Custom-Field Schema Resolution
@@ -264,12 +294,21 @@ export async function POST(request: NextRequest) {
       action === 'check_in_with_billing' ||
       (action === 'check_in' && (body.payment_method !== undefined || body.is_fee_waived !== undefined));
 
-    if (action === 'create_patient') {
+    if (
+      action === 'create_patient' ||
+      action === 'update_patient_status' ||
+      action === 'bulk_deactivate_patients' ||
+      action === 'bulk_update_patient_status' ||
+      action === 'process_lifecycle'
+    ) {
       requiredPermission = 'patient.register';
     } else if (
       action === 'create_appointment' ||
       action === 'reschedule_appointment' ||
-      action === 'log_appointment_call'
+      action === 'log_appointment_call' ||
+      action === 'log_encounter_call' ||
+      action === 'mark_no_show' ||
+      action === 'restore_no_show'
     ) {
       requiredPermission = ['patient.register', 'queue.manage'];
     } else if (isBillingCheckIn) {
@@ -322,7 +361,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const { ctx, fallbackClinicId } = await buildReceptionistActorContext(authResult);
+    const { ctx, fallbackClinicId } = buildReceptionistActorContext(authResult);
     const targetClinicId = requestedClinicId || fallbackClinicId;
 
     if (!targetClinicId) {
@@ -351,6 +390,31 @@ export async function POST(request: NextRequest) {
         },
       });
       return NextResponse.json(result, { status: result.status });
+    }
+
+    if (action === 'update_patient_status') {
+      const result = await updatePatientStatus({
+        ctx,
+        patientId: String(body.patient_id || ''),
+        status: body.status,
+        clinicId: targetClinicId,
+      });
+      return NextResponse.json(result, { status: result.status });
+    }
+
+    if (action === 'bulk_deactivate_patients' || action === 'bulk_update_patient_status') {
+      const result = await bulkTransitionPatientStatus({
+        ctx,
+        clinicId: targetClinicId,
+        patientIds: body.patient_ids,
+        targetStatus: action === 'bulk_deactivate_patients' ? 'inactive' : body.status,
+      });
+      return NextResponse.json(result, { status: result.status });
+    }
+
+    if (action === 'process_lifecycle') {
+      const result = await runPatientLifecycleCheck(ctx);
+      return NextResponse.json({ success: true, data: result }, { status: 200 });
     }
 
     if (action === 'create_appointment') {
@@ -464,7 +528,33 @@ export async function POST(request: NextRequest) {
         encounterId: String(body.encounter_id || ''),
         clinicId: targetClinicId,
         queueStatus: body.queue_status as QueueStatus,
+        expectedQueueStatus:
+          typeof body.expected_queue_status === 'string'
+            ? (body.expected_queue_status as QueueStatus)
+            : null,
+        reason: typeof body.reason === 'string' ? body.reason : null,
         callNote: typeof body.call_note === 'string' ? body.call_note : null,
+        isCorrection: Boolean(body.is_correction),
+      });
+      return NextResponse.json(result, { status: result.status });
+    }
+
+    if (action === 'mark_no_show') {
+      const result = await markAppointmentNoShow({
+        ctx,
+        appointmentId: String(body.appointment_id || ''),
+        clinicId: targetClinicId,
+        reason: typeof body.reason === 'string' ? body.reason : null,
+      });
+      return NextResponse.json(result, { status: result.status });
+    }
+
+    if (action === 'restore_no_show') {
+      const result = await restoreNoShowAppointment({
+        ctx,
+        appointmentId: String(body.appointment_id || ''),
+        clinicId: targetClinicId,
+        reason: typeof body.reason === 'string' ? body.reason : null,
       });
       return NextResponse.json(result, { status: result.status });
     }
@@ -475,6 +565,19 @@ export async function POST(request: NextRequest) {
         input: {
           clinic_id: targetClinicId,
           appointment_id: String(body.appointment_id || ''),
+          outcome: String(body.outcome || ''),
+          notes: typeof body.notes === 'string' ? body.notes : undefined,
+        },
+      });
+      return NextResponse.json(result, { status: result.status });
+    }
+
+    if (action === 'log_encounter_call') {
+      const result = await logEncounterCallNote({
+        ctx,
+        input: {
+          clinic_id: targetClinicId,
+          encounter_id: String(body.encounter_id || ''),
           outcome: String(body.outcome || ''),
           notes: typeof body.notes === 'string' ? body.notes : undefined,
         },

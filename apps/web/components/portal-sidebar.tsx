@@ -6,6 +6,7 @@ import Image from 'next/image';
 import { usePathname } from 'next/navigation';
 import { useBranch } from '../context/branch-context';
 import { ModuleKey } from '@/lib/entitlements';
+import { RECEPTION_DASHBOARD_PERMISSIONS } from '@/lib/permissions';
 import {
   DashboardIcon,
   CalendarIcon,
@@ -32,6 +33,7 @@ import {
   BuildingIcon,
   ChevronDownIcon,
 } from './icons';
+import { useModalScrollLock } from '@/lib/hooks/use-modal-scroll-lock';
 
 export type PortalType = 'doctor' | 'receptionist' | 'pharmacy' | 'owner';
 
@@ -45,7 +47,7 @@ interface SidebarNavItem {
   label: string;
   icon: React.ComponentType<{ className?: string }>;
   href: string;
-  permission?: string;
+  permission?: string | readonly string[];
   moduleKey?: ModuleKey | string;
 }
 
@@ -62,6 +64,9 @@ export function PortalSidebar({ portal, activePath = 'dashboard' }: PortalSideba
     isModuleEnabled,
     isOwner,
   } = useBranch();
+
+  // Prevent background scrolling when mobile sidebar drawer is open
+  useModalScrollLock(Boolean(mobileSidebarOpen));
 
   const pathname = usePathname() || '';
 
@@ -125,8 +130,22 @@ export function PortalSidebar({ portal, activePath = 'dashboard' }: PortalSideba
 
   const filterNavItems = (items: SidebarNavItem[]) =>
     items.filter((item) => {
-      const moduleAllowed = !item.moduleKey || (isModuleEnabled ? isModuleEnabled(item.moduleKey as any) : true);
-      const permissionAllowed = !item.permission || (hasPermission ? hasPermission(item.permission) : true);
+      const moduleAllowed =
+        !item.moduleKey || (isModuleEnabled ? isModuleEnabled(item.moduleKey as any) : true);
+
+      let permissionAllowed = true;
+      if (item.permission) {
+        if (Array.isArray(item.permission)) {
+          permissionAllowed = Boolean(
+            isOwner || (hasPermission && item.permission.some((p) => hasPermission(p)))
+          );
+        } else {
+          permissionAllowed = Boolean(
+            isOwner || (hasPermission && hasPermission(item.permission as string))
+          );
+        }
+      }
+
       return moduleAllowed && permissionAllowed;
     });
 
@@ -148,11 +167,48 @@ export function PortalSidebar({ portal, activePath = 'dashboard' }: PortalSideba
       case 'receptionist': {
         const items: SidebarNavItem[] = [
           // Primary Receptionist Workflow (Unified front desk queue & appointments workspace)
-          { key: 'dashboard', label: 'Front Desk & Queue', icon: DashboardIcon, href: '/reception', moduleKey: 'reception' },
-          { key: 'billing', label: 'Billing & Receipts', icon: ReceiptIcon, href: '/reception?tab=billing', moduleKey: 'billing', permission: 'billing.collect' },
+          {
+            key: 'dashboard',
+            label: 'Front Desk & Queue',
+            icon: DashboardIcon,
+            href: '/reception',
+            moduleKey: 'reception',
+            permission: RECEPTION_DASHBOARD_PERMISSIONS,
+          },
+          {
+            key: 'tokens',
+            label: 'Tokens & Check-ins',
+            icon: ClockIcon,
+            href: '/reception/tokens',
+            moduleKey: 'reception',
+            permission: [...RECEPTION_DASHBOARD_PERMISSIONS, 'visit.read'],
+          },
+          {
+            key: 'patients',
+            label: 'Patients',
+            icon: UsersIcon,
+            href: '/reception/patients',
+            moduleKey: 'reception',
+            permission: RECEPTION_DASHBOARD_PERMISSIONS,
+          },
+          {
+            key: 'billing',
+            label: 'Billing & Receipts',
+            icon: ReceiptIcon,
+            href: '/reception?tab=billing',
+            moduleKey: 'billing',
+            permission: 'billing.collect',
+          },
 
           // Module-Driven Optional Extensions (shown only if clinic has module enabled AND user has permission)
-          { key: 'pharmacy', label: 'Pharmacy Counter', icon: PillIcon, href: '/pharmacy', moduleKey: 'pharmacy', permission: 'pharmacy.dispense' },
+          {
+            key: 'pharmacy',
+            label: 'Pharmacy Counter',
+            icon: PillIcon,
+            href: '/pharmacy',
+            moduleKey: 'pharmacy',
+            permission: 'pharmacy.dispense',
+          },
         ];
         return filterNavItems(items);
       }
@@ -174,6 +230,14 @@ export function PortalSidebar({ portal, activePath = 'dashboard' }: PortalSideba
           { key: 'dashboard', label: 'Dashboard', icon: DashboardIcon, href: '/dashboard' },
           { key: 'analytics', label: 'Analytics', icon: ActivityIcon, href: '/dashboard?tab=analytics', permission: 'reports.read' },
           { key: 'appointments', label: 'Appointments', icon: CalendarIcon, href: '/dashboard?tab=appointments', moduleKey: 'reception' },
+          {
+            key: 'tokens',
+            label: 'Tokens & Check-ins',
+            icon: ClockIcon,
+            href: '/reception/tokens',
+            moduleKey: 'reception',
+            permission: [...RECEPTION_DASHBOARD_PERMISSIONS, 'visit.read'],
+          },
           { key: 'patients', label: 'Patients', icon: UsersIcon, href: '/dashboard?tab=patients', moduleKey: 'reception', permission: 'patient.register' },
           { key: 'billing', label: 'Billing & Revenue', icon: ReceiptIcon, href: '/dashboard?tab=billing', moduleKey: 'billing', permission: 'billing.collect' },
           { key: 'pharmacy', label: 'Pharmacy', icon: PillIcon, href: '/pharmacy', moduleKey: 'pharmacy', permission: 'pharmacy.dispense' },
@@ -205,8 +269,8 @@ export function PortalSidebar({ portal, activePath = 'dashboard' }: PortalSideba
     const isCollapsed = !isMobile && sidebarCollapsed;
 
     return (
-      <div className="flex flex-col justify-between h-full">
-        <div>
+      <div className="flex flex-col justify-between h-full overflow-hidden">
+        <div className="flex-1 overflow-y-auto min-h-0">
           {/* Brand Header */}
           <div
             className={`py-3.5 border-b border-slate-100 flex items-center min-h-[69px] ${
@@ -465,7 +529,7 @@ export function PortalSidebar({ portal, activePath = 'dashboard' }: PortalSideba
 
         {/* Bottom Sidebar Footer */}
         <div
-          className={`py-4 border-t border-slate-100/80 flex items-center text-[11px] text-slate-400 font-medium ${
+          className={`py-4 border-t border-slate-100/80 flex items-center text-[11px] text-slate-400 font-medium shrink-0 ${
             isCollapsed ? 'px-2 justify-center flex-col gap-1' : 'px-5 justify-between'
           }`}
         >
@@ -500,7 +564,7 @@ export function PortalSidebar({ portal, activePath = 'dashboard' }: PortalSideba
 
       {/* Desktop Collapsible Sidebar */}
       <aside
-        className={`hidden md:flex flex-col justify-between select-none min-h-screen transition-all duration-300 ease-in-out bg-white border-r border-slate-200/80 shrink-0 ${
+        className={`hidden md:flex flex-col justify-between select-none h-screen sticky top-0 transition-all duration-300 ease-in-out bg-white border-r border-slate-200/80 shrink-0 z-30 ${
           sidebarCollapsed ? 'w-20' : 'w-64'
         }`}
       >

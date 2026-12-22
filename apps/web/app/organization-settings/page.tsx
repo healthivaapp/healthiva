@@ -90,6 +90,10 @@ function OrganizationSettingsContent() {
   // Tab 3: Tokens & Queue Rules
   const [tokenStyle, setTokenStyle] = useState<string>('T-###');
   const [resetDaily, setResetDaily] = useState<boolean>(true);
+  const [noShowGraceMinutes, setNoShowGraceMinutes] = useState<number>(30);
+  const [autoNoShowEnabled, setAutoNoShowEnabled] = useState<boolean>(true);
+  const [waitWarningMinutes, setWaitWarningMinutes] = useState<number>(20);
+  const [waitHighMinutes, setWaitHighMinutes] = useState<number>(45);
 
   // Tab 4: Active Clinic Modules & Commercial Entitlement State
   const [receptionActive, setReceptionActive] = useState<boolean>(true);
@@ -175,6 +179,16 @@ function OrganizationSettingsContent() {
         // Tokens
         setTokenStyle(s.workflow?.tokenStyle || 'T-###');
         setResetDaily(s.workflow?.resetDaily !== false);
+        setNoShowGraceMinutes(
+          typeof s.workflow?.noShowGraceMinutes === 'number' ? s.workflow.noShowGraceMinutes : 30
+        );
+        setAutoNoShowEnabled(s.workflow?.autoNoShowEnabled !== false);
+        setWaitWarningMinutes(
+          typeof s.workflow?.waitWarningMinutes === 'number' ? s.workflow.waitWarningMinutes : 20
+        );
+        setWaitHighMinutes(
+          typeof s.workflow?.waitHighMinutes === 'number' ? s.workflow.waitHighMinutes : 45
+        );
 
         // Entitled Modules from Plan
         const entitled = data.entitledModules || s.entitledModules;
@@ -298,6 +312,10 @@ function OrganizationSettingsContent() {
           emergencyFeeRupees: Number(emergencyFee) || 0,
           tokenStyle: tokenStyle.trim() || 'T-###',
           resetDaily: resetDaily,
+          noShowGraceMinutes: Number(noShowGraceMinutes) || 0,
+          autoNoShowEnabled,
+          waitWarningMinutes: Number(waitWarningMinutes) || 20,
+          waitHighMinutes: Number(waitHighMinutes) || 45,
           billingChargeCategories: chargeCategories,
         },
         brand: {
@@ -1173,6 +1191,79 @@ function OrganizationSettingsContent() {
                     }`}
                   />
                 </button>
+              </div>
+
+              <div className="pt-4 border-t border-slate-100 space-y-4">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-800">Appointment No-Show &amp; Wait Alerts</h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Configure grace periods for Pending Review / automatic end-of-day No Show and queue wait indicators.
+                  </p>
+                </div>
+
+                <div className="flex items-center justify-between gap-4 p-4 rounded-xl bg-slate-50 border border-slate-200/80">
+                  <div>
+                    <div className="text-sm font-bold text-slate-800">Automatic End-of-Day No Show</div>
+                    <div className="text-xs text-slate-500 mt-0.5">
+                      Automatically mark overdue unattended appointments as No Show after the clinic day ends and grace period passes.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setAutoNoShowEnabled(!autoNoShowEnabled)}
+                    className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
+                      autoNoShowEnabled ? 'bg-[#009fe3]' : 'bg-slate-300'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-5 w-5 transform rounded-full bg-white shadow-md transition duration-200 ease-in-out ${
+                        autoNoShowEnabled ? 'translate-x-5' : 'translate-x-0'
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                      No-Show Grace Period (min)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={240}
+                      value={noShowGraceMinutes}
+                      onChange={(e) => setNoShowGraceMinutes(Math.max(0, Math.min(240, Number(e.target.value) || 0)))}
+                      className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm font-semibold text-slate-800 focus:outline-hidden focus:ring-2 focus:ring-sky-100 focus:border-[#009fe3]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                      Wait Warning Alert (min)
+                    </label>
+                    <input
+                      type="number"
+                      min={5}
+                      max={120}
+                      value={waitWarningMinutes}
+                      onChange={(e) => setWaitWarningMinutes(Math.max(5, Math.min(120, Number(e.target.value) || 20)))}
+                      className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm font-semibold text-slate-800 focus:outline-hidden focus:ring-2 focus:ring-sky-100 focus:border-[#009fe3]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                      High Wait Alert (min)
+                    </label>
+                    <input
+                      type="number"
+                      min={10}
+                      max={240}
+                      value={waitHighMinutes}
+                      onChange={(e) => setWaitHighMinutes(Math.max(10, Math.min(240, Number(e.target.value) || 45)))}
+                      className="w-full h-10 px-3 rounded-xl border border-slate-200 text-sm font-semibold text-slate-800 focus:outline-hidden focus:ring-2 focus:ring-sky-100 focus:border-[#009fe3]"
+                    />
+                  </div>
+                </div>
               </div>
             </div>
           </div>

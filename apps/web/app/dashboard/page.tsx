@@ -12,12 +12,20 @@ import { PharmacyDashboard } from '../../components/dashboards/pharmacy-dashboar
 import { OwnerDashboard } from '../../components/dashboards/owner-dashboard';
 
 import { HealthivaScreenLoader } from '../../components/healthiva-screen-loader';
+import { RECEPTION_DASHBOARD_PERMISSIONS } from '@/lib/permissions';
 
 export default function ClinicDashboardPage() {
   const router = useRouter();
   const [user, setUser] = useState<any>(null);
   const [authLoading, setAuthLoading] = useState(true);
-  const { activeBranch, loading: branchLoading, userRole, isOwner } = useBranch();
+  const {
+    activeBranch,
+    loading: branchLoading,
+    userRole,
+    isOwner,
+    hasPermission,
+    isModuleEnabled,
+  } = useBranch();
 
   const checkAuthAndRedirect = useCallback(async () => {
     try {
@@ -35,19 +43,49 @@ export default function ClinicDashboardPage() {
     }
   }, [router]);
 
-  // Route staff members directly to their role-specific portal
+  // Route staff members directly to their role-specific portal ONLY if authorized
   useEffect(() => {
     if (!authLoading && !branchLoading && user && !isOwner) {
       const normalizedRole = String(userRole || '').trim().toLowerCase();
+
+      const canAccessReception =
+        (isModuleEnabled ? isModuleEnabled('reception') : true) &&
+        RECEPTION_DASHBOARD_PERMISSIONS.some((p) => hasPermission(p));
+      const canAccessPharmacy =
+        (isModuleEnabled ? isModuleEnabled('pharmacy') : true) &&
+        hasPermission('pharmacy.dispense');
+      const canAccessDoctor =
+        hasPermission('visit.write') ||
+        hasPermission('visits.sign') ||
+        (normalizedRole === 'doctor' && hasPermission('visit.read'));
+
       if (normalizedRole === 'receptionist') {
-        router.replace('/reception');
+        if (canAccessReception) {
+          router.replace('/reception');
+        } else if (canAccessPharmacy) {
+          router.replace('/pharmacy');
+        } else if (canAccessDoctor) {
+          router.replace('/doctor');
+        }
       } else if (normalizedRole === 'pharmacist') {
-        router.replace('/pharmacy');
+        if (canAccessPharmacy) {
+          router.replace('/pharmacy');
+        } else if (canAccessReception) {
+          router.replace('/reception');
+        } else if (canAccessDoctor) {
+          router.replace('/doctor');
+        }
       } else if (normalizedRole === 'doctor') {
-        router.replace('/doctor');
+        if (canAccessDoctor) {
+          router.replace('/doctor');
+        } else if (canAccessReception) {
+          router.replace('/reception');
+        } else if (canAccessPharmacy) {
+          router.replace('/pharmacy');
+        }
       }
     }
-  }, [authLoading, branchLoading, user, isOwner, userRole, router]);
+  }, [authLoading, branchLoading, user, isOwner, userRole, hasPermission, isModuleEnabled, router]);
 
   useEffect(() => {
     // 1. Initial Session Verification

@@ -7,8 +7,6 @@ import { useBranch, Branch } from '../context/branch-context';
 import { signOutUser } from '@healthiva/supabase';
 import {
   SearchIcon,
-  BellIcon,
-  MessageSquareIcon,
   BuildingIcon,
   ChevronDownIcon,
   StethoscopeIcon,
@@ -30,11 +28,24 @@ interface PortalTopbarProps {
   user?: any;
   currentPortal: PortalType;
   onSwitchPortal?: (portal: PortalType) => void;
+  pageTitle?: string;
+  pageSubtitle?: string;
+  leftSlotRef?: React.Ref<HTMLDivElement>;
+  rightBeforeBranchSlotRef?: React.Ref<HTMLDivElement>;
 }
 
-export function PortalTopbar({ user, currentPortal, onSwitchPortal }: PortalTopbarProps) {
+export function PortalTopbar({
+  user,
+  currentPortal,
+  onSwitchPortal,
+  pageTitle,
+  pageSubtitle,
+  leftSlotRef,
+  rightBeforeBranchSlotRef,
+}: PortalTopbarProps) {
   const router = useRouter();
   const pathname = usePathname();
+  const isReceptionFrontDesk = pathname === '/reception';
 
   const {
     branches,
@@ -184,9 +195,15 @@ export function PortalTopbar({ user, currentPortal, onSwitchPortal }: PortalTopb
   };
 
   return (
-    <header className="h-16 bg-white border-b border-slate-200/80 px-3.5 sm:px-6 flex items-center justify-between gap-2.5 sm:gap-4 sticky top-0 z-40 select-none">
-      {/* Left: Mobile Hamburger Menu & Global Search Input */}
-      <div className="flex items-center gap-2 flex-1 max-w-md min-w-0">
+    <header
+      className={`bg-white border-b border-slate-200/80 px-3 sm:px-5 flex items-center justify-between gap-2 shrink-0 z-40 select-none ${
+        isReceptionFrontDesk
+          ? 'min-h-14 min-[1400px]:h-16 py-2 min-[1400px]:py-0 flex-wrap min-[1400px]:flex-nowrap'
+          : 'h-16 gap-2.5 sm:gap-4 px-3.5 sm:px-6'
+      }`}
+    >
+      {/* Left: Mobile Hamburger Menu & Global Search (when no pageTitle) */}
+      <div className={`flex items-center gap-2 min-w-0 ${isReceptionFrontDesk ? 'flex-1 min-w-[160px] sm:min-w-[200px]' : 'shrink-0'}`}>
         <button
           onClick={toggleMobileSidebar}
           className="p-2 -ml-1 rounded-xl text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition-colors cursor-pointer shrink-0 md:hidden"
@@ -196,8 +213,16 @@ export function PortalTopbar({ user, currentPortal, onSwitchPortal }: PortalTopb
           <MenuIcon className="w-5 h-5" />
         </button>
 
-        {currentPortal !== 'receptionist' && (
-          <div className="relative flex-1 min-w-0">
+        {isReceptionFrontDesk && (
+          <div
+            ref={leftSlotRef}
+            data-testid="topbar-reception-search-slot"
+            className="flex-1 min-w-0 max-w-full xl:max-w-[260px] 2xl:max-w-[380px]"
+          />
+        )}
+
+        {!pageTitle && currentPortal !== 'receptionist' && !isReceptionFrontDesk && (
+          <div className="relative w-48 sm:w-64 min-w-0">
             <SearchIcon className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               type="text"
@@ -208,8 +233,41 @@ export function PortalTopbar({ user, currentPortal, onSwitchPortal }: PortalTopb
         )}
       </div>
 
+      {/* Middle: Page Title and Subtitle */}
+      {pageTitle && (
+        <div className="flex-1 min-w-0 px-2 sm:px-4 text-left">
+          <div className="flex items-baseline gap-2 min-w-0">
+            <h1 className="text-base sm:text-lg font-black text-slate-900 tracking-tight truncate leading-tight">
+              {pageTitle}
+            </h1>
+            {pageSubtitle && (
+              <span className="text-xs text-slate-400 font-medium truncate hidden lg:inline">
+                — {pageSubtitle}
+              </span>
+            )}
+          </div>
+          {pageSubtitle && (
+            <p className="text-[11px] text-slate-500 font-medium truncate block lg:hidden leading-none mt-0.5">
+              {pageSubtitle}
+            </p>
+          )}
+        </div>
+      )}
+
       {/* Right Controls */}
-      <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+      <div
+        className={`flex items-center gap-1.5 sm:gap-2 ml-auto ${
+          isReceptionFrontDesk ? 'max-w-full flex-wrap min-[1400px]:flex-nowrap justify-end' : 'shrink-0'
+        }`}
+      >
+        {isReceptionFrontDesk && (
+          <div
+            ref={rightBeforeBranchSlotRef}
+            data-testid="topbar-reception-controls-slot"
+            className="flex items-center gap-1.5 shrink-0 max-w-full"
+          />
+        )}
+
         {/* Active Clinic Branch Selector Dropdown */}
         <div className="relative" ref={branchRef}>
           <button
@@ -218,7 +276,7 @@ export function PortalTopbar({ user, currentPortal, onSwitchPortal }: PortalTopb
             title="Switch Active Clinic Branch"
           >
             <BuildingIcon className="w-3.5 h-3.5 text-[#009fe3] shrink-0" />
-            <span className="max-w-[85px] sm:max-w-[170px] truncate text-slate-900 font-extrabold">
+            <span className="max-w-[85px] md:max-w-[100px] lg:max-w-[170px] truncate text-slate-900 font-extrabold">
               {activeBranch?.name || organizationName || (loading ? 'Loading...' : 'Clinic Branch')}
             </span>
             <ChevronDownIcon
@@ -247,7 +305,7 @@ export function PortalTopbar({ user, currentPortal, onSwitchPortal }: PortalTopb
                     .filter((b: Branch) => b.is_active)
                     .map((b: Branch) => {
                       const isSelected = b.id === activeBranch?.id;
-                  return (
+                      return (
                     <button
                       key={b.id}
                       onClick={() => {
@@ -291,7 +349,7 @@ export function PortalTopbar({ user, currentPortal, onSwitchPortal }: PortalTopb
 
         {/* Portal Preview Switcher (Visible to Owners across all modes & portal views) */}
         {isOwner && (
-          <div className="relative hidden sm:block shrink-0" ref={roleRef}>
+          <div className="relative hidden lg:block shrink-0" ref={roleRef}>
             <button
               onClick={() => setRoleDropdownOpen(!roleDropdownOpen)}
               className="flex items-center justify-between gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold bg-slate-100 hover:bg-slate-200/80 text-slate-700 transition-colors cursor-pointer w-[140px] shrink-0"
@@ -329,7 +387,7 @@ export function PortalTopbar({ user, currentPortal, onSwitchPortal }: PortalTopb
         {isOwner && (
           <button
             onClick={handleModeToggle}
-            className={`hidden md:flex items-center justify-center gap-2 px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer shadow-none border w-[125px] shrink-0 ${
+            className={`hidden md:flex items-center justify-center gap-1.5 lg:gap-2 px-2.5 lg:px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer shadow-none border w-auto lg:w-[125px] shrink-0 ${
               mode === 'doctor'
                 ? 'bg-emerald-50 text-emerald-800 border-emerald-300 hover:bg-emerald-100/70'
                 : 'bg-[#042451] text-white border-[#042451] hover:bg-[#07326d]'
@@ -349,23 +407,6 @@ export function PortalTopbar({ user, currentPortal, onSwitchPortal }: PortalTopb
             )}
           </button>
         )}
-
-        {/* Notification Bell */}
-        <button
-          className="relative w-8 h-8 rounded-xl text-slate-500 hover:text-slate-800 hover:bg-slate-100/70 transition-colors cursor-pointer shrink-0 hidden sm:flex items-center justify-center"
-          title="Notifications"
-        >
-          <BellIcon className="w-4 h-4 shrink-0" />
-          <span className="w-2 h-2 rounded-full bg-rose-500 absolute top-1.5 right-1.5 ring-2 ring-white" />
-        </button>
-
-        {/* Direct Messages */}
-        <button
-          className="relative w-8 h-8 rounded-xl text-slate-500 hover:text-slate-800 hover:bg-slate-100/70 transition-colors cursor-pointer shrink-0 hidden sm:flex items-center justify-center"
-          title="Messages"
-        >
-          <MessageSquareIcon className="w-4 h-4 shrink-0" />
-        </button>
 
         {/* Help & Support Button */}
         <button

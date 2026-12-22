@@ -17,12 +17,12 @@ export const dynamic = 'force-dynamic';
 /**
  * Resolves the complete `BillingActorContext` from a verified `AuthorizeSuccess` result.
  */
-async function buildBillingActorContext(
+function buildBillingActorContext(
   auth: AuthorizeSuccess
-): Promise<{
+): {
   ctx: BillingActorContext;
   fallbackClinicId: string | null;
-}> {
+} {
   const {
     client,
     user,
@@ -33,64 +33,29 @@ async function buildBillingActorContext(
     isOwner,
     isPrimaryOwner,
     canPrescribe,
+    clinics,
+    scopedClinicIds,
+    timezone,
+    workflowJson,
   } = auth;
 
-  const [scopesRes, orgRes, settingsRes, clinicsRes] = await Promise.all([
-    client
-      .from('membership_clinic_scopes')
-      .select('clinic_id')
-      .eq('membership_id', membership.id),
-    client
-      .from('organizations')
-      .select('timezone')
-      .eq('id', organizationId)
-      .maybeSingle(),
-    client
-      .from('organization_settings')
-      .select('workflow_json')
-      .eq('organization_id', organizationId)
-      .maybeSingle(),
-    client
-      .from('clinics')
-      .select('id, code, is_active')
-      .eq('organization_id', organizationId)
-      .order('created_at', { ascending: true }),
-  ]);
-
-  const scopedClinicIds = (scopesRes.data || [])
-    .map((r: any) => String(r.clinic_id || ''))
-    .filter(Boolean);
-
-  const allOrgClinicIds = (clinicsRes.data || [])
-    .map((c: any) => String(c.id || ''))
-    .filter(Boolean);
-
+  const allOrgClinicIds = clinics.map((c) => c.id).filter(Boolean);
   const assignedBranchIds = isOwner ? allOrgClinicIds : scopedClinicIds;
 
-  const activeClinics = (clinicsRes.data || []).filter(
-    (c: any) => c.is_active && (isOwner || scopedClinicIds.includes(c.id))
+  const activeClinics = clinics.filter(
+    (c) => c.is_active && (isOwner || scopedClinicIds.includes(c.id))
   );
 
   const defaultBranch =
     (membership.default_clinic_id &&
-    activeClinics.some((c: any) => c.id === membership.default_clinic_id)
+    activeClinics.some((c) => c.id === membership.default_clinic_id)
       ? membership.default_clinic_id
       : null) ||
-    activeClinics.find((c: any) => c.code === 'MAIN')?.id ||
+    activeClinics.find((c) => c.code === 'MAIN')?.id ||
     activeClinics[0]?.id ||
     assignedBranchIds[0] ||
     null;
 
-  const timezone =
-    typeof (orgRes.data as any)?.timezone === 'string' &&
-    (orgRes.data as any).timezone.trim()
-      ? (orgRes.data as any).timezone.trim()
-      : 'Asia/Kolkata';
-
-  const workflowJson = ((settingsRes.data as any)?.workflow_json || {}) as Record<
-    string,
-    any
-  >;
   const tokenStyle =
     typeof workflowJson.token_style === 'string' && workflowJson.token_style.trim()
       ? workflowJson.token_style.trim()
@@ -153,7 +118,7 @@ export async function GET(request: NextRequest) {
       );
     }
 
-    const { ctx, fallbackClinicId } = await buildBillingActorContext(authResult);
+    const { ctx, fallbackClinicId } = buildBillingActorContext(authResult);
     const targetClinicId = requestedClinicId || fallbackClinicId;
 
     let targetInvoiceId = invoiceIdParam;
@@ -208,11 +173,11 @@ export async function GET(request: NextRequest) {
     });
 
     return NextResponse.json(invRes, { status: invRes.status });
-  } catch (err: any) {
+  } catch (err: unknown) {
     return NextResponse.json(
       {
         success: false,
-        error: err?.message || 'Unexpected error in GET /api/billing.',
+        error: err instanceof Error ? err.message : 'Unexpected error in GET /api/billing.',
       },
       { status: 500 }
     );
@@ -292,7 +257,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const { ctx, fallbackClinicId } = await buildBillingActorContext(authResult);
+    const { ctx, fallbackClinicId } = buildBillingActorContext(authResult);
     const targetClinicId = requestedClinicId || fallbackClinicId;
 
     if (!targetClinicId) {
@@ -416,11 +381,11 @@ export async function POST(request: NextRequest) {
       },
       { status: 400 }
     );
-  } catch (err: any) {
+  } catch (err: unknown) {
     return NextResponse.json(
       {
         success: false,
-        error: err?.message || 'Unexpected error in POST /api/billing.',
+        error: err instanceof Error ? err.message : 'Unexpected error in POST /api/billing.',
       },
       { status: 500 }
     );

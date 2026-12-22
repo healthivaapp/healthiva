@@ -179,6 +179,25 @@ export function formatSchemaFieldValue(
   }
 }
 
+const INTERNAL_CUSTOM_FIELD_KEYS = new Set([
+  'call_history',
+  'last_call_outcome',
+  'last_call_note',
+  'last_called_at',
+  'last_call_at',
+  'last_transition_at',
+  'last_transition_from',
+  'last_transition_by',
+  'last_transition_reason',
+  'last_correction',
+  'correction_history',
+  'stage_correction_history',
+  'cancel_reason',
+  'cancelled_at',
+  'cancelled_by',
+  'cancelled_by_user_id',
+]);
+
 export function HistoricalFieldsDisplay({
   customFields,
   formVersionId,
@@ -192,8 +211,10 @@ export function HistoricalFieldsDisplay({
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [isSnapshotMissing, setIsSnapshotMissing] = useState<boolean>(false);
 
-  // Filter out internal system keys like call_history
-  const validEntries = Object.entries(customFields || {}).filter(([k]) => k !== 'call_history');
+  // Filter out internal system metadata keys rendered in dedicated cards
+  const validEntries = Object.entries(customFields || {}).filter(
+    ([k]) => !INTERNAL_CUSTOM_FIELD_KEYS.has(k)
+  );
 
   useEffect(() => {
     if (preResolvedSchema !== undefined) {
@@ -287,14 +308,9 @@ export function HistoricalFieldsDisplay({
   // 2. Fallback display when form_version_id is missing or snapshot failed to resolve
   if (!schema || isSnapshotMissing) {
     return (
-      <div className={`p-3.5 rounded-2xl bg-slate-50 border border-slate-100 space-y-2.5 ${className}`}>
-        <div className="flex items-center justify-between">
-          <div className="text-[11px] font-extrabold text-slate-400 uppercase tracking-wider">
-            Additional Details &amp; Custom Fields
-          </div>
-          <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-slate-200/70 text-slate-600">
-            {formVersionId && isSnapshotMissing ? 'Historical Snapshot Unavailable' : 'Unversioned Record'}
-          </span>
+      <div className={`p-3.5 rounded-2xl bg-slate-50 border border-slate-200/80 space-y-2.5 ${className}`}>
+        <div className="text-[11px] font-extrabold text-slate-500 uppercase tracking-wider">
+          Visit Information
         </div>
         <div className="grid grid-cols-2 gap-2 text-xs">
           {validEntries.map(([key, val]) => (
@@ -326,18 +342,17 @@ export function HistoricalFieldsDisplay({
   // Identify unmapped / archived / dropped fields (present in customFields but not in the schema)
   const unmappedEntries = validEntries.filter(([k]) => !schemaFieldKeySet.has(k));
 
+  if (matchedSchemaFields.length === 0 && unmappedEntries.length === 0) {
+    return null;
+  }
+
   return (
-    <div className={`p-3.5 rounded-2xl bg-slate-50 border border-slate-100 space-y-3 ${className}`}>
-      <div className="flex items-center justify-between">
-        <div className="text-[11px] font-extrabold text-slate-500 uppercase tracking-wider">
-          Encounter Clinical Details
-        </div>
-        <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-sky-100 text-sky-800 border border-sky-200">
-          Historical Schema Active
-        </span>
+    <div className={`p-3.5 rounded-2xl bg-slate-50 border border-slate-200/80 space-y-3 ${className}`}>
+      <div className="text-[11px] font-extrabold text-slate-500 uppercase tracking-wider">
+        Visit Information
       </div>
 
-      {matchedSchemaFields.length > 0 ? (
+      {matchedSchemaFields.length > 0 && (
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
           {matchedSchemaFields.map((field) => {
             const rawVal = customFields[field.field_key];
@@ -370,8 +385,6 @@ export function HistoricalFieldsDisplay({
             );
           })}
         </div>
-      ) : (
-        <p className="text-xs text-slate-400 italic">No configured fields filled for this visit.</p>
       )}
 
       {/* Render unmapped / archived fields to guarantee ZERO data loss */}

@@ -17,16 +17,41 @@ dist/
 *.mobileprovision
 *.orig.*
 
+# Nx cache
+.nx/cache/
+
+# Android build & native outputs
+apps/mobile/android/build/
+apps/mobile/android/app/build/
+apps/mobile/android/app/.cxx/
+*.apk
+*.aab
+
 # Environment variables (SECURITY - NEVER COMMIT TO GIT)
 .env
 .env*.local
 .env.*
 !.env.example
+!.env.test.example
 
-# Debug logs
+# Debug logs & crash dumps
+*.log
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
+Crashpad/
+*.dmp
+*.pma
+
+# Temporary browser profiles & test-generated root artifacts
+chrome_print_debug_*/
+chrome_debug_*/
+scratch/chrome_debug_*/
+debug_*.png
+barch3_*.html
+barch3_*.pdf
+test_*.html
+test_*.pdf
 
 # OS metadata
 .DS_Store

@@ -1,0 +1,13 @@
+name = "healthiva-scheduled-cron"
+main = "scheduled-cron-worker.ts"
+compatibility_date = "2026-12-01"
+
+[triggers]
+# Daily at 02:00 IST (20:30 UTC)
+crons = ["30 20 * * *"]
+
+[vars]
+HEALTHIVA_BASE_URL = "https://your-healthiva-domain.example"
+
+# Configure secret before deploying:
+# wrangler secret put CRON_SECRET

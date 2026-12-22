@@ -1,13 +1,62 @@
 'use client';
 
 import React, { useState, useEffect } from 'react';
-import { signInWithEmail, getCurrentUser, getSupabaseClient } from '@healthiva/supabase';
+import { signInWithEmail, signOutUser, getCurrentUser, getSupabaseClient } from '@healthiva/supabase';
 import type { AuthResult } from '@healthiva/types';
 import { useRouter } from 'next/navigation';
 import Image from 'next/image';
 import Link from 'next/link';
 import { CheckCircleIcon } from '@/components/icons';
 import { HealthivaScreenLoader } from '@/components/healthiva-screen-loader';
+import { RECEPTION_DASHBOARD_PERMISSIONS } from '@/lib/permissions';
+
+/**
+ * Resolves the primary or fallback authorized workspace for a user based on
+ * effective clinic modules and verified RBAC permissions.
+ * Returns null if the user has no accessible workspaces (preventing redirect loops).
+ */
+function resolveAuthorizedWorkspace(roleData: any): string | null {
+  if (!roleData || typeof roleData !== 'object') return null;
+
+  const isOwner = Boolean(
+    roleData.isOwner || roleData.isPrimaryOwner || roleData.isAdministrator
+  );
+  if (isOwner) {
+    return '/dashboard';
+  }
+
+  const role = String(roleData.userRole || '').trim().toLowerCase();
+  const perms: string[] = Array.isArray(roleData.userPermissions) ? roleData.userPermissions : [];
+  const effModules = roleData.effectiveModules || {};
+
+  const hasPerm = (p: string) => perms.includes(p);
+  const isModEnabled = (m: string) => Boolean(effModules[m] !== false);
+
+  // 1. Role-preferred portal check
+  if (role === 'receptionist' && isModEnabled('reception') && RECEPTION_DASHBOARD_PERMISSIONS.some(hasPerm)) {
+    return '/reception';
+  }
+  if (role === 'pharmacist' && isModEnabled('pharmacy') && hasPerm('pharmacy.dispense')) {
+    return '/pharmacy';
+  }
+  if (role === 'doctor' && (hasPerm('visit.write') || hasPerm('visits.sign') || hasPerm('visit.read'))) {
+    return '/doctor';
+  }
+
+  // 2. Cross-portal fallback: check if user holds access to ANY other active workspace
+  if (isModEnabled('reception') && RECEPTION_DASHBOARD_PERMISSIONS.some(hasPerm)) {
+    return '/reception';
+  }
+  if (isModEnabled('pharmacy') && hasPerm('pharmacy.dispense')) {
+    return '/pharmacy';
+  }
+  if (hasPerm('visit.write') || hasPerm('visits.sign')) {
+    return '/doctor';
+  }
+
+  // 3. User has no authorized workspace
+  return null;
+}
 
 export default function LoginPage() {
   const router = useRouter();
@@ -19,6 +68,8 @@ export default function LoginPage() {
   const [checkingAuth, setCheckingAuth] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [loginSuccess, setLoginSuccess] = useState<AuthResult | null>(null);
+  const [restrictedSessionUser, setRestrictedSessionUser] = useState<{ email?: string; name?: string } | null>(null);
+  const [isSigningOut, setIsSigningOut] = useState(false);
 
   // Load remembered email on mount
   useEffect(() => {
@@ -31,22 +82,22 @@ export default function LoginPage() {
     }
   }, []);
 
-  // If already authenticated, redirect forward to their role portal immediately
+  // If already authenticated, redirect forward to their verified authorized portal immediately.
+  // Never redirect to a portal whose module is disabled or whose permissions have been revoked.
   useEffect(() => {
     async function checkExistingSession() {
       try {
+        if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('signed_out') === 'true') {
+          await signOutUser();
+          localStorage.removeItem('healthiva_user_role');
+          setCheckingAuth(false);
+          return;
+        }
+
         const user = await getCurrentUser();
         if (user) {
           const supabase = getSupabaseClient();
           const { data: { session } } = await supabase.auth.getSession();
-          const cachedRole = (typeof window !== 'undefined' ? localStorage.getItem('healthiva_user_role') : '') || '';
-          let targetRoute = cachedRole === 'receptionist'
-            ? '/reception'
-            : cachedRole === 'pharmacist'
-            ? '/pharmacy'
-            : cachedRole === 'doctor'
-            ? '/doctor'
-            : '/dashboard';
 
           if (session?.access_token) {
             try {
@@ -54,25 +105,30 @@ export default function LoginPage() {
                 headers: { Authorization: `Bearer ${session.access_token}` },
               });
               const roleData = await roleRes.json();
-              const resolvedRole = (roleData.userRole || '').toLowerCase();
+              const resolvedRole = (roleData?.userRole || '').toLowerCase();
               if (resolvedRole && typeof window !== 'undefined') {
                 localStorage.setItem('healthiva_user_role', resolvedRole);
               }
-              if (!roleData.isOwner) {
-                if (resolvedRole === 'receptionist') {
-                  targetRoute = '/reception';
-                } else if (resolvedRole === 'pharmacist') {
-                  targetRoute = '/pharmacy';
-                } else if (resolvedRole === 'doctor') {
-                  targetRoute = '/doctor';
-                }
+
+              const targetRoute = resolveAuthorizedWorkspace(roleData);
+              if (targetRoute) {
+                router.replace(targetRoute);
+                return;
               }
+
+              // Authenticated user exists but has NO active/authorized clinic workspaces
+              // (e.g. Receptionist with revoked permissions or disabled reception module)
+              // STOP the redirect loop and present login / sign-out recovery options.
+              setRestrictedSessionUser({
+                email: user.email,
+                name: roleData?.profile?.full_name || user.email,
+              });
+              setCheckingAuth(false);
+              return;
             } catch (roleErr) {
               console.warn('[Session Role Resolution]:', roleErr);
             }
           }
-          router.replace(targetRoute);
-          return;
         }
       } catch (err) {
         console.warn('[Login Auth Check]:', err);
@@ -104,8 +160,6 @@ export default function LoginPage() {
       if (result.error) {
         setErrorMessage(result.error);
       } else {
-        setLoginSuccess(result);
-        
         // Handle "Remember Me" persistence
         if (typeof window !== 'undefined') {
           if (rememberMe) {
@@ -115,15 +169,8 @@ export default function LoginPage() {
           }
         }
 
-        // Determine role-based route by querying actual membership role & authority
-        const cachedLoginRole = (typeof window !== 'undefined' ? localStorage.getItem('healthiva_user_role') : '') || '';
-        let targetRoute = cachedLoginRole === 'receptionist'
-          ? '/reception'
-          : cachedLoginRole === 'pharmacist'
-          ? '/pharmacy'
-          : cachedLoginRole === 'doctor'
-          ? '/doctor'
-          : '/dashboard';
+        // Determine authorized role-based route by querying actual membership role & verified permissions
+        let targetRoute: string | null = null;
 
         try {
           const supabase = getSupabaseClient();
@@ -133,32 +180,38 @@ export default function LoginPage() {
               headers: { Authorization: `Bearer ${session.access_token}` },
             });
             const roleData = await roleRes.json();
-            const resolvedRole = (roleData.userRole || '').toLowerCase();
+            const resolvedRole = (roleData?.userRole || '').toLowerCase();
             if (resolvedRole && typeof window !== 'undefined') {
               localStorage.setItem('healthiva_user_role', resolvedRole);
             }
-            if (!roleData.isOwner) {
-              if (resolvedRole === 'receptionist') {
-                targetRoute = '/reception';
-              } else if (resolvedRole === 'pharmacist') {
-                targetRoute = '/pharmacy';
-              } else if (resolvedRole === 'doctor') {
-                targetRoute = '/doctor';
-              }
-            }
+
+            targetRoute = resolveAuthorizedWorkspace(roleData);
           }
         } catch (roleErr) {
           console.warn('[Login Role Resolution]:', roleErr);
         }
 
-        setTimeout(() => {
-          // Full navigation replace to guarantee clean reload of all providers & caches
-          if (typeof window !== 'undefined') {
-            window.location.replace(targetRoute);
-          } else {
-            router.replace(targetRoute);
-          }
-        }, 600);
+        if (targetRoute) {
+          setLoginSuccess(result);
+          setTimeout(() => {
+            if (typeof window !== 'undefined') {
+              window.location.replace(targetRoute as string);
+            } else {
+              router.replace(targetRoute as string);
+            }
+          }, 600);
+        } else {
+          // Account authenticated but has NO authorized workspace. Do NOT bounce into restricted loop.
+          setLoginSuccess(null);
+          setErrorMessage(
+            'Login successful, but your account does not currently have access to any enabled clinic workspace (permissions revoked or clinic module disabled). Please contact your clinic administrator.'
+          );
+          setRestrictedSessionUser({
+            email: result.user?.email || email.trim(),
+            name: result.profile?.full_name || email.trim(),
+          });
+          setLoading(false);
+        }
       }
     } catch (err: any) {
       setErrorMessage(err?.message || 'An unexpected login error occurred.');
@@ -213,6 +266,43 @@ export default function LoginPage() {
               Sign In to Continue
             </p>
           </div>
+
+          {/* Active Session Without Workspaces Recovery Alert */}
+          {restrictedSessionUser && (
+            <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 mb-5 text-left space-y-2.5">
+              <div className="flex items-start gap-2.5">
+                <div className="w-5 h-5 rounded-full bg-amber-100 text-amber-800 flex items-center justify-center shrink-0 mt-0.5 text-xs font-bold">
+                  !
+                </div>
+                <div className="min-w-0 flex-1">
+                  <p className="text-xs font-bold text-amber-900">Signed in without workspace access</p>
+                  <p className="text-xs text-amber-700 leading-relaxed mt-0.5">
+                    Your account (<strong>{restrictedSessionUser.email}</strong>) is currently signed in, but does not have access to any enabled clinic workspace (permissions revoked or module disabled).
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={isSigningOut}
+                onClick={async () => {
+                  setIsSigningOut(true);
+                  try {
+                    await signOutUser();
+                    if (typeof window !== 'undefined') {
+                      localStorage.removeItem('healthiva_user_role');
+                    }
+                    setRestrictedSessionUser(null);
+                    setErrorMessage(null);
+                  } finally {
+                    setIsSigningOut(false);
+                  }
+                }}
+                className="w-full text-xs font-bold py-2 px-3 rounded-xl bg-amber-100 hover:bg-amber-200 text-amber-900 transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+              >
+                {isSigningOut ? 'Signing out...' : 'Sign Out & Switch Account →'}
+              </button>
+            </div>
+          )}
 
           {loginSuccess ? (
             <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-6 text-center animate-fadeIn">

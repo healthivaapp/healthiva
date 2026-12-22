@@ -1,7 +1,7 @@
 'use client';
 
 import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
-import { getCurrentUser, getSupabaseClient } from '@healthiva/supabase';
+import { getSupabaseClient } from '@healthiva/supabase';
 import {
   ModuleKey,
   ModulesMap,
@@ -194,57 +194,55 @@ export function BranchProvider({ children }: { children: React.ReactNode }) {
   // Track whether initial clinic hydration has completed for the current user so tab switches never flash full-screen loaders
   const hasHydratedRef = React.useRef<boolean>(false);
   const hydratedUserIdRef = React.useRef<string | null>(null);
+  const inFlightRefreshRef = React.useRef<Promise<void> | null>(null);
 
-  // Load user role, operating mode, and branches
+  // Load user role, operating mode, and branches (deduplicated & single-hop session resolution)
   const refreshBranches = useCallback(async (isSilent = false) => {
-    const shouldShowLoader = !isSilent && !hasHydratedRef.current;
-    try {
-      if (shouldShowLoader) {
-        setLoading(true);
-      }
-      const user = await getCurrentUser();
-      if (!user) {
-        hasHydratedRef.current = false;
-        hydratedUserIdRef.current = null;
-        setBranches([]);
-        setActiveBranchState(null);
-        setCurrentUser(null);
-        setUserProfile(null);
-        setLoading(false);
-        return;
-      }
+    if (inFlightRefreshRef.current) {
+      return inFlightRefreshRef.current;
+    }
 
-      // If a different user logged in without page reload, show loader for the new user's initial hydration
-      if (hydratedUserIdRef.current && hydratedUserIdRef.current !== user.id && !isSilent) {
-        hasHydratedRef.current = false;
-        setLoading(true);
-      }
-
-      setCurrentUser(user);
-
-      const supabase = getSupabaseClient();
-      let session = (await supabase.auth.getSession()).data?.session;
-      let token = session?.access_token;
-
-      // On fresh tab reload or hard refresh, Supabase might need an asynchronous tick to recover the session from storage
-      if (!token && user) {
-        await new Promise((r) => setTimeout(r, 120));
-        session = (await supabase.auth.getSession()).data?.session;
-        token = session?.access_token;
-      }
-
-      if (!token) {
-        if (!user) {
-          setLoading(false);
+    const run = async () => {
+      const shouldShowLoader = !isSilent && !hasHydratedRef.current;
+      try {
+        if (shouldShowLoader) {
+          setLoading(true);
         }
-        return;
-      }
 
-      const res = await fetch('/api/branches', {
-        headers: {
-          Authorization: `Bearer ${token}`,
-        },
-      });
+        const supabase = getSupabaseClient();
+        let session = (await supabase.auth.getSession()).data?.session;
+        if (!session?.access_token) {
+          await new Promise((r) => setTimeout(r, 120));
+          session = (await supabase.auth.getSession()).data?.session;
+        }
+
+        const token = session?.access_token;
+        const user = session?.user ?? null;
+
+        if (!user || !token) {
+          hasHydratedRef.current = false;
+          hydratedUserIdRef.current = null;
+          setBranches([]);
+          setActiveBranchState(null);
+          setCurrentUser(null);
+          setUserProfile(null);
+          setLoading(false);
+          return;
+        }
+
+        // If a different user logged in without page reload, show loader for the new user's initial hydration
+        if (hydratedUserIdRef.current && hydratedUserIdRef.current !== user.id && !isSilent) {
+          hasHydratedRef.current = false;
+          setLoading(true);
+        }
+
+        setCurrentUser(user);
+
+        const res = await fetch('/api/branches', {
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        });
 
       const data = await res.json();
 
@@ -392,11 +390,18 @@ export function BranchProvider({ children }: { children: React.ReactNode }) {
             }
           }
         }
-    } catch (err) {
-      console.error('[BranchContext refreshBranches error]:', err);
-    } finally {
-      setLoading(false);
-    }
+      } catch (err) {
+        console.error('[BranchContext refreshBranches error]:', err);
+      } finally {
+        setLoading(false);
+      }
+    };
+
+    const promise = run().finally(() => {
+      inFlightRefreshRef.current = null;
+    });
+    inFlightRefreshRef.current = promise;
+    return promise;
   }, []);
 
   useEffect(() => {

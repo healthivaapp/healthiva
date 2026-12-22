@@ -10,13 +10,14 @@ import {
   ReceiptIcon,
   RefreshCwIcon,
 } from '../icons';
-import type { InvoiceRecord, InvoiceItemRecord, PaymentRecord } from '@/lib/services/billing-service';
-import { formatPaiseToRupees, calculateCashChange } from '@/lib/services/billing-service';
+import type { InvoiceRecord, InvoiceItemRecord, PaymentRecord } from '@/lib/utils/billing-format';
+import { formatPaiseToRupees, calculateCashChange } from '@/lib/utils/billing-format';
 import { apiFetch } from '@/lib/api-client';
 import {
   DEFAULT_CHARGE_CATEGORIES,
   ChargeCategoryConfig,
 } from '@/lib/types/charge-category';
+import { useModalScrollLock } from '@/lib/hooks/use-modal-scroll-lock';
 
 export { DEFAULT_CHARGE_CATEGORIES };
 
@@ -49,6 +50,9 @@ export function AddChargesModal({
   onOpenReceipt,
   onClose,
 }: AddChargesModalProps) {
+  // Prevent background page scrolling while modal is open
+  useModalScrollLock(true);
+
   const [invoice, setInvoice] = useState<(InvoiceRecord & { items: InvoiceItemRecord[]; payments: PaymentRecord[] }) | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);

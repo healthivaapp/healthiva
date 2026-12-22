@@ -159,22 +159,28 @@ export function ClinicScheduleEditor({ initialBranchId, onSaved }: ClinicSchedul
     setIsDirty(true);
   };
 
-  // Handler: Toggle Day Open/Closed
-  const handleToggleDay = (day: DayOfWeek) => {
+  // Handler: Set Day Mode ('open' | '24_hours' | 'closed')
+  const handleSetDayMode = (day: DayOfWeek, targetMode: 'open' | '24_hours' | 'closed') => {
     setCurrentEditSchedule((prev) => {
       const next = deepClone(prev);
-      const isCurrentlyClosed = next.weekly_schedule[day].is_closed;
-      next.weekly_schedule[day].is_closed = !isCurrentlyClosed;
+      const dayEntry = next.weekly_schedule[day];
 
-      if (!isCurrentlyClosed) {
-        // Now closed
-        next.weekly_schedule[day].closed_reason = 'Weekly Off / Closed';
-        next.weekly_schedule[day].shifts = [];
+      if (targetMode === 'closed') {
+        dayEntry.is_closed = true;
+        dayEntry.is_24_hours = undefined;
+        dayEntry.closed_reason = 'Weekly Off / Closed';
+        dayEntry.shifts = [];
+      } else if (targetMode === '24_hours') {
+        dayEntry.is_closed = false;
+        dayEntry.is_24_hours = true;
+        dayEntry.closed_reason = undefined;
+        // Preserve previously configured shifts so switching back to Open restores them
       } else {
-        // Now open: restore default shift if empty
-        next.weekly_schedule[day].closed_reason = undefined;
-        if (next.weekly_schedule[day].shifts.length === 0) {
-          next.weekly_schedule[day].shifts = [
+        dayEntry.is_closed = false;
+        dayEntry.is_24_hours = undefined;
+        dayEntry.closed_reason = undefined;
+        if (!dayEntry.shifts || dayEntry.shifts.length === 0) {
+          dayEntry.shifts = [
             { name: 'Morning OPD', start: '09:00', end: '13:00' },
           ];
         }
@@ -714,13 +720,19 @@ export function ClinicScheduleEditor({ initialBranchId, onSaved }: ClinicSchedul
       <div className="space-y-4">
         {DAYS_OF_WEEK.map((day) => {
           const daySchedule = currentEditSchedule.weekly_schedule[day] as DaySchedule;
-          const isClosed = daySchedule?.is_closed;
+          const isClosed = Boolean(daySchedule?.is_closed);
+          const is24Hours = !isClosed && Boolean(daySchedule?.is_24_hours);
+          const dayMode: 'open' | '24_hours' | 'closed' = isClosed
+            ? 'closed'
+            : is24Hours
+            ? '24_hours'
+            : 'open';
 
           return (
             <div
               key={day}
               data-testid={`day-card-${day}`}
-              className={`rounded-2xl border transition-all p-5 ${
+              className={`rounded-2xl border transition-all p-4 sm:p-5 ${
                 isClosed
                   ? 'bg-slate-50/80 border-slate-200/80'
                   : 'bg-white border-slate-200/80 shadow-2xs'
@@ -736,27 +748,31 @@ export function ClinicScheduleEditor({ initialBranchId, onSaved }: ClinicSchedul
                     className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full ${
                       isClosed
                         ? 'bg-amber-100 text-amber-800 border border-amber-200'
+                        : is24Hours
+                        ? 'bg-sky-100 text-[#009fe3] border border-sky-200'
                         : 'bg-emerald-100 text-emerald-800 border border-emerald-200'
                     }`}
                   >
-                    {isClosed ? 'Closed / Off' : `${daySchedule.shifts.length} Shift(s)`}
+                    {isClosed
+                      ? 'Closed / Off'
+                      : is24Hours
+                      ? 'Open 24 Hours'
+                      : `${daySchedule.shifts.length} Shift(s)`}
                   </span>
                 </div>
 
-                <div className="flex items-center gap-3">
-                  {/* Two-state segmented pill toggle: Open / Closed */}
+                <div className="flex flex-wrap items-center gap-2 sm:gap-3">
+                  {/* Three-state segmented pill toggle: Open / 24 Hours / Closed */}
                   <div
                     data-testid={`day-toggle-${day}`}
-                    className="inline-flex items-center p-0.5 rounded-xl bg-slate-100 border border-slate-200"
+                    className="inline-flex flex-wrap items-center p-0.5 rounded-xl bg-slate-100 border border-slate-200"
                   >
                     <button
                       type="button"
                       data-testid={`day-toggle-${day}-open`}
-                      onClick={() => {
-                        if (isClosed) handleToggleDay(day);
-                      }}
-                      className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                        !isClosed
+                      onClick={() => handleSetDayMode(day, 'open')}
+                      className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                        dayMode === 'open'
                           ? 'bg-emerald-600 text-white shadow-xs'
                           : 'text-slate-600 hover:text-slate-900'
                       }`}
@@ -766,12 +782,23 @@ export function ClinicScheduleEditor({ initialBranchId, onSaved }: ClinicSchedul
                     </button>
                     <button
                       type="button"
+                      data-testid={`day-toggle-${day}-24h`}
+                      onClick={() => handleSetDayMode(day, '24_hours')}
+                      className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                        dayMode === '24_hours'
+                          ? 'bg-[#009fe3] text-white shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      <ClockIcon className="w-3.5 h-3.5" />
+                      <span>24 Hours</span>
+                    </button>
+                    <button
+                      type="button"
                       data-testid={`day-toggle-${day}-closed`}
-                      onClick={() => {
-                        if (!isClosed) handleToggleDay(day);
-                      }}
-                      className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                        isClosed
+                      onClick={() => handleSetDayMode(day, 'closed')}
+                      className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                        dayMode === 'closed'
                           ? 'bg-rose-600 text-white shadow-xs'
                           : 'text-slate-600 hover:text-slate-900'
                       }`}
@@ -781,7 +808,7 @@ export function ClinicScheduleEditor({ initialBranchId, onSaved }: ClinicSchedul
                     </button>
                   </div>
 
-                  {!isClosed && (
+                  {dayMode === 'open' && (
                     <button
                       data-testid={`add-shift-btn-${day}`}
                       type="button"
@@ -795,7 +822,7 @@ export function ClinicScheduleEditor({ initialBranchId, onSaved }: ClinicSchedul
                 </div>
               </div>
 
-              {/* Closed State Banner */}
+              {/* Closed State Banner / 24-Hour Banner / Active Shifts List */}
               {isClosed ? (
                 <div className="pt-3 flex flex-col sm:flex-row sm:items-center gap-3">
                   <span className="text-xs font-semibold text-amber-800 shrink-0">
@@ -808,6 +835,16 @@ export function ClinicScheduleEditor({ initialBranchId, onSaved }: ClinicSchedul
                     placeholder="e.g. Weekly Off / Closed"
                     className="flex-1 bg-white border border-slate-200 text-xs text-slate-700 px-3 py-1.5 rounded-lg focus:outline-none focus:ring-1 focus:ring-amber-500"
                   />
+                </div>
+              ) : is24Hours ? (
+                <div
+                  data-testid={`day-24h-banner-${day}`}
+                  className="pt-3 flex items-center gap-2.5 text-xs text-sky-900 bg-sky-50/70 border border-sky-200/80 rounded-xl px-3.5 py-2.5 mt-3"
+                >
+                  <ClockIcon className="w-4 h-4 text-[#009fe3] shrink-0" />
+                  <span>
+                    <strong>Open 24 Hours (12:00 AM – 12:00 AM):</strong> Continuous availability for appointments and walk-ins throughout this local calendar day. Previously configured shifts are preserved.
+                  </span>
                 </div>
               ) : (
                 /* Active Shifts List */

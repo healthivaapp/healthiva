@@ -83,7 +83,7 @@ export async function GET(request: Request) {
       return NextResponse.json({ error: authResult.error }, { status: authResult.status || 403 });
     }
 
-    const { client, organizationId, roleOverrides } = authResult;
+    const { client, organizationId, roleOverrides, clinics: authClinics } = authResult;
 
     const docPerms = resolveRoleEffectivePermissions({
       roleId: ROLE_UUIDS.doctor,
@@ -122,50 +122,51 @@ export async function GET(request: Request) {
       owner: ownerPerms,
     };
 
-    // Fetch all clinics in organization to map branches & grant Owner full scope
-    const { data: allClinicsData } = await client
-      .from('clinics')
-      .select('id, name, code, city')
-      .eq('organization_id', organizationId);
-
-    const allClinics: ClinicRow[] = (allClinicsData as ClinicRow[]) || [];
+    // Reuse clinics already resolved by authorizeRequest() (0 extra DB queries)
+    const allClinics: ClinicRow[] = (authClinics || []).map((c) => ({
+      id: c.id,
+      name: c.name,
+      code: c.code,
+      city: c.city ?? undefined,
+    }));
     const clinicMap = new Map<string, ClinicRow>(allClinics.map((c) => [c.id, c]));
 
-    // Fetch all staff invitations for this organization (owner has full read permissions)
-    let allInvitations: StaffInvitationRow[] = [];
-    try {
-      const { data: invList } = await client
+    // Fetch staff_invitations and memberships in parallel
+    const [invRes, memsRes] = await Promise.all([
+      client
         .from('staff_invitations')
         .select('*, role:roles(id, name, description)')
         .eq('organization_id', organizationId)
-        .order('created_at', { ascending: false });
+        .order('created_at', { ascending: false }),
+      client
+        .from('memberships')
+        .select(`
+          id,
+          user_id,
+          status,
+          is_primary_owner,
+          org_authority,
+          permission_mode,
+          custom_permissions,
+          default_clinic_id,
+          joined_at,
+          created_at,
+          membership_roles(role:roles(id, name, description, icon, is_custom, can_prescribe)),
+          membership_clinic_scopes(clinic:clinics(id, name, code, city))
+        `)
+        .eq('organization_id', organizationId)
+        .order('created_at', { ascending: true }),
+    ]);
 
-      if (invList) {
-        allInvitations = invList as unknown as StaffInvitationRow[];
-      }
-    } catch (invCatchErr) {
-      console.warn('[Note: allInvitations query bypass]:', invCatchErr);
+    const allInvitations: StaffInvitationRow[] = invRes.error
+      ? []
+      : ((invRes.data as unknown as StaffInvitationRow[]) || []);
+    if (invRes.error) {
+      console.warn('[Note: allInvitations query bypass]:', invRes.error.message);
     }
 
-    // Fetch memberships directly with role and branch scopes (Primary source of truth with full RBAC fields)
-    const { data: memberships, error: memsError } = await client
-      .from('memberships')
-      .select(`
-        id,
-        user_id,
-        status,
-        is_primary_owner,
-        org_authority,
-        permission_mode,
-        custom_permissions,
-        default_clinic_id,
-        joined_at,
-        created_at,
-        membership_roles(role:roles(id, name, description, icon, is_custom, can_prescribe)),
-        membership_clinic_scopes(clinic:clinics(id, name, code, city))
-      `)
-      .eq('organization_id', organizationId)
-      .order('created_at', { ascending: true });
+    const memberships = memsRes.data;
+    const memsError = memsRes.error;
 
     if (memsError) {
       console.warn('[Warning fetching memberships]:', memsError.message);

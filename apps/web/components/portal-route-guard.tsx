@@ -1,11 +1,13 @@
 'use client';
 
-import React from 'react';
+import React, { useState } from 'react';
 import NextLink from 'next/link';
 import { useBranch } from '../context/branch-context';
 import { ShieldCheckIcon } from './icons';
 import { HealthivaScreenLoader } from './healthiva-screen-loader';
 import { ModuleKey } from '@/lib/entitlements';
+import { RECEPTION_DASHBOARD_PERMISSIONS } from '@/lib/permissions';
+import { signOutUser } from '@healthiva/supabase';
 
 export type ProtectedPortalType = 'doctor' | 'reception' | 'pharmacy';
 
@@ -92,31 +94,75 @@ export function PortalRouteGuard({ portal, children }: PortalRouteGuardProps) {
         hasPermission('visits.sign') ||
         (normalizedRole === 'doctor' && hasPermission('visit.read'));
     } else if (portal === 'reception') {
-      // Standard Doctors use `/doctor` for their OPD queue and should not enter the Receptionist Portal.
-      if (normalizedRole === 'doctor') {
-        isAllowed = false;
-      } else {
-        isAllowed =
-          hasPermission('patient.register') ||
-          hasPermission('queue.manage') ||
-          hasPermission('billing.collect');
-      }
+      // Receptionist Desk & Patient Directory access is governed strictly by Receptionist Dashboard permissions
+      // (any role, including Doctor, Receptionist, or Staff, is granted access if they hold the required permission)
+      isAllowed = RECEPTION_DASHBOARD_PERMISSIONS.some((p) => hasPermission(p));
     } else if (portal === 'pharmacy') {
       // Pharmacy Portal requires both `isModuleEnabled('pharmacy')` AND `hasPermission('pharmacy.dispense')`
       isAllowed = hasPermission('pharmacy.dispense');
     }
   }
 
-  // Compute direct return URL to the user's assigned workspace
-  const assignedWorkspaceHref = hasOwnerAuthority
-    ? '/dashboard'
-    : normalizedRole === 'receptionist' && isModuleEnabled('reception')
-    ? '/reception'
-    : normalizedRole === 'pharmacist' && isModuleEnabled('pharmacy') && hasPermission('pharmacy.dispense')
-    ? '/pharmacy'
-    : normalizedRole === 'doctor'
-    ? '/doctor'
-    : '/dashboard';
+  const [isSigningOut, setIsSigningOut] = useState(false);
+  const [signOutError, setSignOutError] = useState<string | null>(null);
+
+  const handleSignOut = async () => {
+    if (isSigningOut) return;
+    setIsSigningOut(true);
+    setSignOutError(null);
+    try {
+      if (typeof window !== 'undefined') {
+        localStorage.removeItem('healthiva_user_role');
+      }
+      const res = await signOutUser();
+      if (res?.error) {
+        setSignOutError(res.error);
+        setIsSigningOut(false);
+        return;
+      }
+      // Hard navigation ensures complete memory cleanup and clean session invalidation
+      window.location.href = '/login?signed_out=true';
+    } catch (err: any) {
+      setSignOutError(err?.message || 'Failed to sign out. Please try again.');
+      setIsSigningOut(false);
+    }
+  };
+
+  // Dynamically compute genuinely authorized alternate workspaces (excluding current restricted portal)
+  const alternateWorkspaces: Array<{ title: string; href: string }> = [];
+
+  if (hasOwnerAuthority && portal !== 'doctor') {
+    alternateWorkspaces.push({ title: 'Clinic Administration', href: '/dashboard' });
+  }
+
+  if (portal !== 'doctor') {
+    const canAccessDoctor =
+      hasOwnerAuthority ||
+      hasPermission('visit.write') ||
+      hasPermission('visits.sign') ||
+      (normalizedRole === 'doctor' && hasPermission('visit.read'));
+    if (canAccessDoctor) {
+      alternateWorkspaces.push({ title: 'Doctor Consultation Desk', href: '/doctor' });
+    }
+  }
+
+  if (portal !== 'reception') {
+    const canAccessReception =
+      (isModuleEnabled ? isModuleEnabled('reception') : true) &&
+      RECEPTION_DASHBOARD_PERMISSIONS.some((p) => hasPermission(p));
+    if (canAccessReception) {
+      alternateWorkspaces.push({ title: 'Front Desk & Reception', href: '/reception' });
+    }
+  }
+
+  if (portal !== 'pharmacy') {
+    const canAccessPharmacy =
+      (isModuleEnabled ? isModuleEnabled('pharmacy') : true) &&
+      hasPermission('pharmacy.dispense');
+    if (canAccessPharmacy) {
+      alternateWorkspaces.push({ title: 'Pharmacy Counter', href: '/pharmacy' });
+    }
+  }
 
   if (!isAllowed) {
     return (
@@ -145,6 +191,13 @@ export function PortalRouteGuard({ portal, children }: PortalRouteGuardProps) {
               <strong className="text-slate-700">{meta.requiredSummary}</strong> capabilities.
             </p>
           )}
+
+          {signOutError && (
+            <div className="bg-rose-50 border border-rose-200 rounded-xl p-3 text-rose-700 text-xs font-medium mb-4 text-left">
+              {signOutError}
+            </div>
+          )}
+
           <div className="space-y-2.5">
             {hasOwnerAuthority && isModuleDisabledByClinic && (
               <NextLink
@@ -154,12 +207,46 @@ export function PortalRouteGuard({ portal, children }: PortalRouteGuardProps) {
                 Enable Module in Clinic Settings →
               </NextLink>
             )}
-            <NextLink
-              href={assignedWorkspaceHref}
-              className="inline-flex items-center justify-center w-full bg-[#009fe3] hover:bg-[#008bc7] text-white text-xs sm:text-sm font-bold py-3 rounded-xl transition-colors cursor-pointer shadow-none"
-            >
-              ← Return to Your Assigned Workspace
-            </NextLink>
+
+            {alternateWorkspaces.length > 0 ? (
+              <>
+                <NextLink
+                  href={alternateWorkspaces[0].href}
+                  className="inline-flex items-center justify-center w-full bg-[#009fe3] hover:bg-[#008bc7] text-white text-xs sm:text-sm font-bold py-3 rounded-xl transition-colors cursor-pointer shadow-none"
+                >
+                  Go to {alternateWorkspaces[0].title} →
+                </NextLink>
+                <button
+                  type="button"
+                  onClick={handleSignOut}
+                  disabled={isSigningOut}
+                  className="inline-flex items-center justify-center w-full bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs sm:text-sm font-bold py-2.5 rounded-xl transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                >
+                  {isSigningOut ? 'Signing out...' : 'Sign Out & Switch Account'}
+                </button>
+              </>
+            ) : (
+              <div className="space-y-3">
+                <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-amber-800 text-xs text-left">
+                  No other clinic workspaces are currently accessible with your account permissions. Please sign out and sign in with an authorized account or contact your clinic administrator.
+                </div>
+                <button
+                  type="button"
+                  onClick={handleSignOut}
+                  disabled={isSigningOut}
+                  className="inline-flex items-center justify-center w-full bg-[#009fe3] hover:bg-[#008bc7] text-white text-xs sm:text-sm font-bold py-3 rounded-xl transition-colors cursor-pointer shadow-none disabled:opacity-60 disabled:cursor-not-allowed"
+                >
+                  {isSigningOut ? (
+                    <span className="flex items-center gap-2">
+                      <span className="w-4 h-4 rounded-full border-2 border-white/30 border-t-white animate-spin" />
+                      <span>Signing out...</span>
+                    </span>
+                  ) : (
+                    'Sign Out & Return to Login'
+                  )}
+                </button>
+              </div>
+            )}
           </div>
         </div>
       </div>

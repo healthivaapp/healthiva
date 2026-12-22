@@ -246,18 +246,26 @@ export default function StaffSettingsPage() {
           }),
         ]);
 
-        const rolesData = await rolesRes.json();
-        if (rolesData.success && Array.isArray(rolesData.roles)) {
-          rolesData.roles.forEach((r: any) => {
-            if (r.roleName && Array.isArray(r.permissions)) {
-              dynamicTemplates[r.roleName] = r.permissions;
-            }
-          });
+        if (rolesRes.ok && (rolesRes.headers.get('content-type') || '').includes('application/json')) {
+          const rolesData = await rolesRes.json();
+          if (rolesData.success && Array.isArray(rolesData.roles)) {
+            rolesData.roles.forEach((r: { roleName?: string; permissions?: string[] }) => {
+              if (r.roleName && Array.isArray(r.permissions)) {
+                dynamicTemplates[r.roleName] = r.permissions;
+              }
+            });
+          }
+        } else {
+          console.warn('[Load Staff] /api/roles/permissions returned non-JSON or error status:', rolesRes.status);
         }
 
-        const listData = await listRes.json();
-        if (listData.success && Array.isArray(listData.roles) && listData.roles.length > 0) {
-          setAvailableRoles(listData.roles);
+        if (listRes.ok && (listRes.headers.get('content-type') || '').includes('application/json')) {
+          const listData = await listRes.json();
+          if (listData.success && Array.isArray(listData.roles) && listData.roles.length > 0) {
+            setAvailableRoles(listData.roles);
+          }
+        } else {
+          console.warn('[Load Staff] /api/roles returned non-JSON or error status:', listRes.status);
         }
       } catch (rolesErr) {
         console.warn('[Note: role templates load bypass]:', rolesErr);

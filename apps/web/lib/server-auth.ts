@@ -1,4 +1,5 @@
 import { createClient, type SupabaseClient, type User } from '@supabase/supabase-js';
+import { createHash } from 'node:crypto';
 import {
   ALL_PERMISSIONS,
   DEFAULT_ROLE_PERMISSIONS,
@@ -90,6 +91,21 @@ export interface AuthorizedRoleInfo {
   organization_id?: string | null;
 }
 
+export interface AuthorizedClinicSummary {
+  id: string;
+  organization_id: string;
+  name: string;
+  code: string;
+  is_active: boolean;
+  address?: string | null;
+  city?: string | null;
+  phone?: string | null;
+  email?: string | null;
+  gstin?: string | null;
+  upi_vpa?: string | null;
+  created_at?: string | null;
+}
+
 export interface AuthorizeSuccess {
   authorized: true;
   client: SupabaseClient;
@@ -98,8 +114,12 @@ export interface AuthorizeSuccess {
   membership: AuthorizedMembership;
   organizationId: string;
   organizationName: string;
+  timezone: string;
   specialty: string;
   logoUrl: string | null;
+  workflowJson: Record<string, unknown>;
+  clinics: AuthorizedClinicSummary[];
+  scopedClinicIds: string[];
   isOwner: boolean;
   isPrimaryOwner: boolean;
   isAdministrator: boolean;
@@ -137,15 +157,15 @@ export const SYSTEM_ROLE_UUIDS: Record<string, string> = {
  * Ensures PostgreSQL RLS and `auth.uid()` resolve to the authenticated caller for all queries and RPCs.
  */
 export function getAuthenticatedClient(token: string): SupabaseClient {
-  const url =
-    process.env.NEXT_PUBLIC_SUPABASE_URL ||
-    process.env.SUPABASE_URL ||
-    'https://hhilecvljlzbrdyykpxo.supabase.co';
-
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL || process.env.SUPABASE_URL;
   const anonKey =
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-    process.env.SUPABASE_ANON_KEY ||
-    'sb_publishable_nf9iq1lzJRV2k8aHq-eZ3g_uzPPPm4Q';
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY;
+
+  if (!url || !anonKey) {
+    throw new Error(
+      'NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY must be configured.'
+    );
+  }
 
   return createClient(url, anonKey, {
     auth: { persistSession: false, autoRefreshToken: false },
@@ -161,14 +181,12 @@ export function getAuthenticatedClient(token: string): SupabaseClient {
  * NEVER use for normal user-scoped API requests or user-facing billing RPCs.
  */
 export function getServiceRoleClient(): SupabaseClient {
-  const url =
-    process.env.NEXT_PUBLIC_SUPABASE_URL ||
-    process.env.SUPABASE_URL ||
-    'https://hhilecvljlzbrdyykpxo.supabase.co';
-
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL || process.env.SUPABASE_URL;
   const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (!serviceKey) {
-    throw new Error('SUPABASE_SERVICE_ROLE_KEY is required for privileged operations.');
+  if (!url || !serviceKey) {
+    throw new Error(
+      'NEXT_PUBLIC_SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are required for privileged operations.'
+    );
   }
 
   return createClient(url, serviceKey, {
@@ -201,7 +219,8 @@ export function resolveRoleEffectivePermissions(params: {
   } = params;
 
   const normalizedName = (roleName || '').trim().toLowerCase();
-  if (normalizedName === 'owner') {
+  const CANONICAL_OWNER_ROLE_ID = '11111111-1111-1111-1111-111111111111';
+  if (roleId === CANONICAL_OWNER_ROLE_ID || (!isCustom && normalizedName === 'owner')) {
     return [...ALL_PERMISSIONS];
   }
 
@@ -210,20 +229,26 @@ export function resolveRoleEffectivePermissions(params: {
   // 1. If organization_role_permissions has non-empty rows for this role, use them
   if (orgRolePermCodes.length > 0) {
     resolved = [...orgRolePermCodes];
+  } else if (roleOverrides !== null && (typeof roleOverrides !== 'object' || Array.isArray(roleOverrides))) {
+    // Malformed role_overrides root: fail closed instead of restoring factory defaults
+    resolved = [];
   } else {
     // 2. Check explicit override in organization_settings.workflow_json.role_overrides
-    // This preserves an intentionally empty array `[]` when an admin unchecks all permissions!
-    const explicitById = roleOverrides && roleId ? roleOverrides[roleId] : undefined;
-    const explicitByName = roleOverrides && roleName ? roleOverrides[roleName] : undefined;
-    const explicitByLower =
-      roleOverrides && normalizedName ? roleOverrides[normalizedName] : undefined;
+    // This preserves an intentionally empty array `[]` when an admin unchecks all permissions,
+    // and fails closed if an explicit override key has a malformed non-array value.
+    const hasKey = (k: string) =>
+      Boolean(roleOverrides && k && Object.prototype.hasOwnProperty.call(roleOverrides, k));
+    const hasExplicitKey = hasKey(roleId) || hasKey(roleName) || hasKey(normalizedName);
+    const matchedVal = hasKey(roleId)
+      ? roleOverrides![roleId]
+      : hasKey(roleName)
+      ? roleOverrides![roleName]
+      : hasKey(normalizedName)
+      ? roleOverrides![normalizedName]
+      : undefined;
 
-    if (Array.isArray(explicitById)) {
-      resolved = [...explicitById];
-    } else if (Array.isArray(explicitByName)) {
-      resolved = [...explicitByName];
-    } else if (Array.isArray(explicitByLower)) {
-      resolved = [...explicitByLower];
+    if (hasExplicitKey) {
+      resolved = Array.isArray(matchedVal) ? [...matchedVal] : [];
     } else if (isCustom) {
       // 3. Custom roles have no factory defaults; if no rows exist, permissions are []
       resolved = [];
@@ -471,6 +496,67 @@ export async function verifyRoleBelongsToOrg(
  *   4. Authority & RBAC Permission Gate (+ Universal NMC `visits.sign` Invariant for ALL users including Primary Owner)
  *   5. Branch Scope Gate (verifies target clinic_id belongs to org, is active for writes, and is in user's scope)
  */
+const AUTH_USER_CACHE_TTL_MS = 5_000;
+const authUserCache = new Map<string, { user: User; expiresAt: number }>();
+const authUserInFlight = new Map<string, Promise<{ user: User | null; error: unknown }>>();
+
+function getJwtExpMs(token: string): number {
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 3) return 0;
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+    return typeof payload?.exp === 'number' ? payload.exp * 1000 : 0;
+  } catch {
+    return 0;
+  }
+}
+
+async function getVerifiedAuthUser(
+  client: SupabaseClient,
+  token: string,
+  skipCache = false
+): Promise<{ user: User | null; error: unknown }> {
+  const tokenHash = createHash('sha256').update(token).digest('hex');
+  const now = Date.now();
+  if (!skipCache) {
+    const cached = authUserCache.get(tokenHash);
+    if (cached && cached.expiresAt > now) {
+      return { user: cached.user, error: null };
+    }
+    if (cached) {
+      authUserCache.delete(tokenHash);
+    }
+  }
+
+  const existingInFlight = authUserInFlight.get(tokenHash);
+  if (existingInFlight) {
+    return existingInFlight;
+  }
+
+  const promise = (async () => {
+    const { data, error } = await client.auth.getUser(token);
+    if (!error && data?.user) {
+      const expMs = getJwtExpMs(token);
+      const ttl = expMs > 0 ? Math.min(AUTH_USER_CACHE_TTL_MS, Math.max(0, expMs - Date.now())) : AUTH_USER_CACHE_TTL_MS;
+      if (ttl > 200) {
+        if (authUserCache.size > 500) {
+          authUserCache.clear();
+        }
+        authUserCache.set(tokenHash, { user: data.user, expiresAt: Date.now() + ttl });
+      }
+      return { user: data.user, error: null };
+    }
+    return { user: null, error };
+  })();
+
+  authUserInFlight.set(tokenHash, promise);
+  try {
+    return await promise;
+  } finally {
+    authUserInFlight.delete(tokenHash);
+  }
+}
+
 export async function authorizeRequest(
   request: Request,
   options: AuthorizeRequestOptions = {}
@@ -490,10 +576,8 @@ export async function authorizeRequest(
   }
 
   const client = getAuthenticatedClient(token);
-  const {
-    data: { user },
-    error: userError,
-  } = await client.auth.getUser(token);
+  const isReadMethod = request.method === 'GET' || request.method === 'HEAD';
+  const { user, error: userError } = await getVerifiedAuthUser(client, token, !isReadMethod);
 
   if (userError || !user) {
     return {
@@ -565,9 +649,9 @@ export async function authorizeRequest(
   const organizationId = membership.organization_id;
 
   // ---------------------------------------------------------------------------
-  // STAGE 3: Fetch Role, Profile, Organization & Settings
+  // STAGE 3: Fetch Role, Profile, Organization, Settings, Subscription, Clinics & Scopes in Parallel
   // ---------------------------------------------------------------------------
-  const [memRoleRes, profileRes, orgRes, orgSettingsRes] = await Promise.all([
+  const [memRoleRes, profileRes, orgRes, orgSettingsRes, subRes, clinicsRes, scopesRes] = await Promise.all([
     client
       .from('membership_roles')
       .select('role_id, role:roles(id, name, description, icon, is_custom, can_prescribe, organization_id)')
@@ -579,7 +663,7 @@ export async function authorizeRequest(
       .maybeSingle(),
     client
       .from('organizations')
-      .select('id, name, slug')
+      .select('id, name, slug, timezone')
       .eq('id', organizationId)
       .maybeSingle(),
     client
@@ -587,6 +671,22 @@ export async function authorizeRequest(
       .select('specialty_template, brand_json, workflow_json, modules_json')
       .eq('organization_id', organizationId)
       .maybeSingle(),
+    client
+      .from('subscriptions')
+      .select(
+        'id, organization_id, plan_code, status, trial_ends_at, current_period_end, plan:plans(code, name, description, modules, features, limits, entitlements_json)'
+      )
+      .eq('organization_id', organizationId)
+      .maybeSingle(),
+    client
+      .from('clinics')
+      .select('id, organization_id, name, code, is_active, address, city, phone, email, gstin, upi_vpa, created_at')
+      .eq('organization_id', organizationId)
+      .order('created_at', { ascending: true }),
+    client
+      .from('membership_clinic_scopes')
+      .select('clinic_id')
+      .eq('membership_id', membership.id),
   ]);
 
   const memRoleRows = Array.isArray(memRoleRes.data) ? memRoleRes.data : [];
@@ -637,27 +737,23 @@ export async function authorizeRequest(
   const roleOverrides =
     (workflowJson.role_overrides as Record<string, string[]> | undefined) || null;
 
-  // Fetch organization subscription & commercial plan (gracefully falls back to trial_pro if migration 12 is not yet applied)
+  // Resolve organization subscription & commercial plan from parallel Stage 3 query
   let subscriptionRow: RawSubscriptionRecord | null = null;
   let planRow: RawPlanRecord | null = null;
-  try {
-    const { data: subData, error: subErr } = await client
-      .from('subscriptions')
-      .select(
-        'id, organization_id, plan_code, status, trial_ends_at, current_period_end, plan:plans(code, name, description, modules, features, limits, entitlements_json)'
-      )
-      .eq('organization_id', organizationId)
-      .maybeSingle();
-
-    if (!subErr && subData) {
-      subscriptionRow = subData as unknown as RawSubscriptionRecord;
-      const rawPlan = (subData as any).plan;
-      planRow = Array.isArray(rawPlan) ? rawPlan[0] || null : rawPlan || null;
-    }
-  } catch {
-    subscriptionRow = null;
-    planRow = null;
+  if (!subRes.error && subRes.data) {
+    subscriptionRow = subRes.data as unknown as RawSubscriptionRecord;
+    const rawPlan = (subRes.data as any).plan;
+    planRow = Array.isArray(rawPlan) ? rawPlan[0] || null : rawPlan || null;
   }
+
+  const orgClinics = (Array.isArray(clinicsRes.data) ? clinicsRes.data : []) as AuthorizedClinicSummary[];
+  const scopedClinicIds = (Array.isArray(scopesRes.data) ? scopesRes.data : [])
+    .map((r: any) => String(r.clinic_id || ''))
+    .filter(Boolean);
+  const timezone =
+    typeof (orgRes.data as any)?.timezone === 'string' && (orgRes.data as any).timezone.trim()
+      ? (orgRes.data as any).timezone.trim()
+      : 'Asia/Kolkata';
 
   // Resolve orthogonal Commercial Entitlements, Clinic Configuration, and Effective Modules
   const entitlements = resolveOrgEntitlements({
@@ -675,18 +771,30 @@ export async function authorizeRequest(
   // ---------------------------------------------------------------------------
   let userPermissions: PermissionCode[] = [];
 
-  if (isOwner) {
+  if (isPrimaryOwner) {
     userPermissions = [...ALL_PERMISSIONS];
   } else if (
     membership.permission_mode === 'custom' &&
     Array.isArray(membership.custom_permissions)
   ) {
-    userPermissions = resolveEffectivePermissions(
+    const customResolved = resolveEffectivePermissions(
       roleName,
       'custom',
       membership.custom_permissions,
       roleOverrides
     ).filter((p) => p !== 'org.manage');
+
+    if (isAdministrator) {
+      const adminBase = ALL_PERMISSIONS.filter(
+        (p) => p !== 'patient.import' && p !== 'patient.export'
+      );
+      const explicitImportExport = customResolved.filter(
+        (p) => p === 'patient.import' || p === 'patient.export'
+      );
+      userPermissions = Array.from(new Set([...adminBase, ...explicitImportExport]));
+    } else {
+      userPermissions = customResolved;
+    }
   } else if (primaryRoleId) {
     const roleId = String(primaryRoleId);
     const [{ data: orgRolePerms }, { data: defRolePerms }] = await Promise.all([
@@ -713,7 +821,7 @@ export async function authorizeRequest(
       )
       .filter((c): c is string => Boolean(c));
 
-    userPermissions = resolveRoleEffectivePermissions({
+    const roleResolved = resolveRoleEffectivePermissions({
       roleId,
       roleName: roleObj?.name || roleName,
       isCustom: Boolean(roleObj?.is_custom),
@@ -722,13 +830,37 @@ export async function authorizeRequest(
       defaultRolePermCodes,
       roleOverrides,
     });
+
+    if (isAdministrator) {
+      const adminBase = ALL_PERMISSIONS.filter(
+        (p) => p !== 'patient.import' && p !== 'patient.export'
+      );
+      const explicitImportExport = roleResolved.filter(
+        (p) => p === 'patient.import' || p === 'patient.export'
+      );
+      userPermissions = Array.from(new Set([...adminBase, ...explicitImportExport]));
+    } else {
+      userPermissions = roleResolved;
+    }
   } else {
-    userPermissions = resolveEffectivePermissions(
+    const fallbackResolved = resolveEffectivePermissions(
       roleName,
       (membership.permission_mode as 'template' | 'custom') || 'template',
       membership.custom_permissions,
       roleOverrides
     ).filter((p) => p !== 'org.manage');
+
+    if (isAdministrator) {
+      const adminBase = ALL_PERMISSIONS.filter(
+        (p) => p !== 'patient.import' && p !== 'patient.export'
+      );
+      const explicitImportExport = fallbackResolved.filter(
+        (p) => p === 'patient.import' || p === 'patient.export'
+      );
+      userPermissions = Array.from(new Set([...adminBase, ...explicitImportExport]));
+    } else {
+      userPermissions = fallbackResolved;
+    }
   }
 
   // UNIVERSAL NMC CLINICAL PRESCRIBING INVARIANT:
@@ -830,6 +962,10 @@ export async function authorizeRequest(
       if (perm === 'visits.sign') {
         return canPrescribe && userPermissions.includes('visits.sign');
       }
+      if (perm === 'patient.import' || perm === 'patient.export') {
+        if (isPrimaryOwner) return true;
+        return userPermissions.includes(perm);
+      }
       if (isOwner) return true;
       return userPermissions.includes(perm);
     };
@@ -848,16 +984,11 @@ export async function authorizeRequest(
   }
 
   // ---------------------------------------------------------------------------
-  // STAGE 7: Evaluate Optional Branch Scope Gate (`targetClinicId`)
+  // STAGE 7: Evaluate Optional Branch Scope Gate (`targetClinicId`) using Stage 3 data
   // ---------------------------------------------------------------------------
   if (options.targetClinicId) {
     const cleanClinicId = options.targetClinicId.trim();
-    const { data: clinicRow } = await client
-      .from('clinics')
-      .select('id, organization_id, is_active')
-      .eq('id', cleanClinicId)
-      .eq('organization_id', organizationId)
-      .maybeSingle();
+    const clinicRow = orgClinics.find((c) => c.id === cleanClinicId);
 
     if (!clinicRow) {
       return {
@@ -879,21 +1010,12 @@ export async function authorizeRequest(
       };
     }
 
-    if (!isOwner) {
-      const { data: scopeRow } = await client
-        .from('membership_clinic_scopes')
-        .select('clinic_id')
-        .eq('membership_id', membership.id)
-        .eq('clinic_id', cleanClinicId)
-        .maybeSingle();
-
-      if (!scopeRow) {
-        return {
-          authorized: false,
-          error: 'Access denied: You are not assigned to this clinic branch scope.',
-          status: 403,
-        };
-      }
+    if (!isOwner && !scopedClinicIds.includes(cleanClinicId)) {
+      return {
+        authorized: false,
+        error: 'Access denied: You are not assigned to this clinic branch scope.',
+        status: 403,
+      };
     }
   }
 
@@ -905,8 +1027,12 @@ export async function authorizeRequest(
     membership,
     organizationId,
     organizationName: org?.name || 'My Clinic',
+    timezone,
     specialty: String(orgSettings?.specialty_template || 'general_opd'),
     logoUrl,
+    workflowJson,
+    clinics: orgClinics,
+    scopedClinicIds,
     isOwner,
     isPrimaryOwner,
     isAdministrator,
@@ -947,6 +1073,7 @@ export function evaluateOrthogonalAccess(params: {
     entitlements,
     userPermissions,
     isOwner = false,
+    isPrimaryOwner = false,
     canPrescribe = false,
     assignedBranchIds,
     allowedClinicIds,
@@ -1018,6 +1145,10 @@ export function evaluateOrthogonalAccess(params: {
     const hasPerm = (perm: PermissionCode): boolean => {
       if (perm === 'visits.sign') {
         return canPrescribe && userPermissions.includes('visits.sign');
+      }
+      if (perm === 'patient.import' || perm === 'patient.export') {
+        if (isPrimaryOwner) return true;
+        return userPermissions.includes(perm);
       }
       if (isOwner) return true;
       return userPermissions.includes(perm);

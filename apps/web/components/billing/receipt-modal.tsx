@@ -7,11 +7,15 @@ import {
   FileTextIcon,
   AlertCircleIcon,
 } from '../icons';
-import type { ReceiptData, ReceiptFormat } from '@/lib/services/billing-service';
-import { formatPaiseToRupees } from '@/lib/services/billing-service';
+import type { ReceiptData, ReceiptFormat } from '@/lib/utils/billing-format';
+import { formatPaiseToRupees } from '@/lib/utils/billing-format';
 import { apiFetch } from '@/lib/api-client';
+import { useModalScrollLock } from '@/lib/hooks/use-modal-scroll-lock';
 
 export type LabelDesignVariant = 'design_a' | 'design_b';
+export type PrintProfile = 'actual_size' | 'standard_sheet';
+
+const PRINT_PROFILE_STORAGE_KEY = 'healthiva_receipt_print_profile';
 
 interface ReceiptModalProps {
   invoiceId: string;
@@ -28,8 +32,13 @@ interface ReceiptModalProps {
  *  - 0% dashboard leakage, 0 blank pages, 0 repeated headers.
  *  - Complete removal of barcodes and QR codes.
  */
-export function buildLabelPrintHtml(design: LabelDesignVariant, receipt: ReceiptData): string {
+export function buildLabelPrintHtml(
+  design: LabelDesignVariant,
+  receipt: ReceiptData,
+  printProfile: PrintProfile = 'actual_size'
+): string {
   const isA = design === 'design_a';
+  const isStandardSheet = printProfile === 'standard_sheet';
 
   const patientAge = receipt.patient.date_of_birth
     ? `${Math.max(0, new Date().getFullYear() - new Date(receipt.patient.date_of_birth).getFullYear())} Y`
@@ -70,7 +79,7 @@ export function buildLabelPrintHtml(design: LabelDesignVariant, receipt: Receipt
   <title>${receipt.patient.patient_code}_Chart_Label</title>
   <style>
     @page {
-      size: 100mm 50mm;
+      size: ${isStandardSheet ? 'A5 portrait' : '100mm 50mm'};
       margin: 0mm;
     }
     *, *::before, *::after {
@@ -81,12 +90,12 @@ export function buildLabelPrintHtml(design: LabelDesignVariant, receipt: Receipt
       print-color-adjust: exact !important;
     }
     html, body {
-      width: 100mm;
-      height: 50mm;
-      max-width: 100mm;
-      max-height: 50mm;
+      width: ${isStandardSheet ? '148mm' : '100mm'};
+      height: ${isStandardSheet ? '208mm' : '50mm'};
+      max-width: ${isStandardSheet ? '148mm' : '100mm'};
+      max-height: ${isStandardSheet ? '208mm' : '50mm'};
       margin: 0 !important;
-      padding: 0 !important;
+      padding: ${isStandardSheet ? '8mm 4mm' : '0'} !important;
       background: #ffffff;
       overflow: hidden !important;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
@@ -106,6 +115,17 @@ export function buildLabelPrintHtml(design: LabelDesignVariant, receipt: Receipt
       page-break-after: avoid !important;
       page-break-inside: avoid !important;
       break-inside: avoid !important;
+      ${isStandardSheet ? 'transform: scale(2); transform-origin: top left;' : ''}
+    }
+    @media print {
+      html, body {
+        width: ${isStandardSheet ? '148mm' : '100mm'} !important;
+        height: ${isStandardSheet ? '208mm' : '50mm'} !important;
+        max-width: ${isStandardSheet ? '148mm' : '100mm'} !important;
+        max-height: ${isStandardSheet ? '208mm' : '50mm'} !important;
+        margin: 0 !important;
+        padding: ${isStandardSheet ? '8mm 4mm' : '0'} !important;
+      }
     }
     .truncate {
       overflow: hidden;
@@ -275,7 +295,11 @@ export function buildLabelPrintHtml(design: LabelDesignVariant, receipt: Receipt
 /**
  * Builds standalone, isolated HTML document for printing 80mm continuous thermal receipts.
  */
-export function buildThermalPrintHtml(receipt: ReceiptData): string {
+export function buildThermalPrintHtml(
+  receipt: ReceiptData,
+  printProfile: PrintProfile = 'actual_size'
+): string {
+  const isStandardSheet = printProfile === 'standard_sheet';
   const serviceDateFormatted = receipt.encounter.service_date
     ? new Date(receipt.encounter.service_date).toLocaleDateString('en-IN')
     : new Date(receipt.invoice.invoice_date).toLocaleDateString('en-IN');
@@ -284,6 +308,16 @@ export function buildThermalPrintHtml(receipt: ReceiptData): string {
     ? `${receipt.doctor.full_name}${receipt.doctor.doctor_reg_no ? ` (${receipt.doctor.doctor_reg_no})` : ''}`
     : null;
 
+  // Dynamic roll height in mm so short slips don't waste paper and multi-item slips don't clip
+  const estimatedHeightMm = Math.max(
+    135,
+    108 +
+      receipt.items.length * 7 +
+      receipt.payments.length * 6 +
+      (receipt.encounter.token_number ? 18 : 0) +
+      (receipt.clinic.address ? 8 : 0)
+  );
+
   return `<!DOCTYPE html>
 <html>
 <head>
@@ -291,7 +325,7 @@ export function buildThermalPrintHtml(receipt: ReceiptData): string {
   <title>${receipt.invoice.invoice_number || 'OPD'}_Thermal_Receipt</title>
   <style>
     @page {
-      size: 80mm 210mm;
+      size: ${isStandardSheet ? 'A5 portrait' : `80mm ${estimatedHeightMm}mm`};
       margin: 0mm;
     }
     *, *::before, *::after {
@@ -302,8 +336,8 @@ export function buildThermalPrintHtml(receipt: ReceiptData): string {
       print-color-adjust: exact !important;
     }
     html, body {
-      width: 80mm;
-      max-width: 80mm;
+      width: ${isStandardSheet ? '148mm' : '80mm'};
+      max-width: ${isStandardSheet ? '148mm' : '80mm'};
       margin: 0 !important;
       padding: 0 !important;
       background: #ffffff;
@@ -312,12 +346,32 @@ export function buildThermalPrintHtml(receipt: ReceiptData): string {
       font-size: 11px;
       line-height: 1.3;
     }
+    @media print {
+      html, body {
+        width: ${isStandardSheet ? '148mm' : '80mm'} !important;
+        max-width: ${isStandardSheet ? '148mm' : '80mm'} !important;
+        margin: 0 !important;
+        padding: 0 !important;
+      }
+    }
+    .thermal-sheet-shell {
+      width: 100%;
+      border-collapse: collapse;
+    }
+    .thermal-sheet-spacer {
+      height: 8mm;
+    }
     .thermal-receipt {
       width: 80mm;
       max-width: 80mm;
       padding: 3mm 4mm;
       box-sizing: border-box;
-      margin: 0 auto;
+      margin: 0;
+      ${isStandardSheet ? 'zoom: 1.8;' : ''}
+    }
+    .thermal-line-item {
+      break-inside: avoid;
+      page-break-inside: avoid;
     }
     .dashed-divider {
       border-bottom: 1px dashed #64748b;
@@ -338,9 +392,11 @@ export function buildThermalPrintHtml(receipt: ReceiptData): string {
   </style>
 </head>
 <body>
+  ${isStandardSheet ? '<table class="thermal-sheet-shell"><thead><tr><td class="thermal-sheet-spacer"></td></tr></thead><tfoot><tr><td class="thermal-sheet-spacer"></td></tr></tfoot><tbody><tr><td style="padding: 0 2mm;">' : ''}
   <div class="thermal-receipt">
     <!-- Clinic Header -->
     <div style="text-align: center; padding-bottom: 2px;">
+      ${receipt.clinic.logo_url ? `<img src="${receipt.clinic.logo_url}" style="max-height: 28px; max-width: 56mm; object-fit: contain; margin: 0 auto 3px auto; display: block;" alt="" />` : ''}
       <div style="font-size: 12.5px; font-weight: 900; text-transform: uppercase;">${receipt.clinic.name}</div>
       ${receipt.clinic.address ? `<div style="font-size: 9.5px; color: #475569; margin-top: 1px;">${receipt.clinic.address}</div>` : ''}
       ${receipt.clinic.phone ? `<div style="font-size: 9.5px; color: #475569;">Ph: ${receipt.clinic.phone}</div>` : ''}
@@ -402,7 +458,7 @@ export function buildThermalPrintHtml(receipt: ReceiptData): string {
         ${receipt.items
           .map(
             (item) => `
-          <div class="flex-row">
+          <div class="flex-row thermal-line-item">
             <span class="truncate" style="max-width: 50mm;">${item.description}${item.quantity > 1 ? ` x${item.quantity}` : ''}</span>
             <span class="bold" style="flex-shrink: 0;">${item.is_waived ? 'WAIVED' : formatPaiseToRupees(item.total_paise)}</span>
           </div>
@@ -490,6 +546,7 @@ export function buildThermalPrintHtml(receipt: ReceiptData): string {
       <div class="bold" style="color: #334155; margin-top: 2px;">${receipt.clinic.name || 'Healthiva Clinic'}</div>
     </div>
   </div>
+  ${isStandardSheet ? '</td></tr></tbody></table>' : ''}
 </body>
 </html>`;
 }
@@ -497,7 +554,11 @@ export function buildThermalPrintHtml(receipt: ReceiptData): string {
 /**
  * Builds standalone, isolated HTML document for printing Standard A4 Tax Invoices.
  */
-export function buildA4PrintHtml(receipt: ReceiptData): string {
+export function buildA4PrintHtml(
+  receipt: ReceiptData,
+  _printProfile: PrintProfile = 'actual_size'
+): string {
+  void _printProfile;
   const serviceDateFormatted = receipt.encounter.service_date
     ? new Date(receipt.encounter.service_date).toLocaleDateString('en-IN')
     : new Date(receipt.invoice.invoice_date).toLocaleDateString('en-IN');
@@ -510,7 +571,7 @@ export function buildA4PrintHtml(receipt: ReceiptData): string {
   <style>
     @page {
       size: A4 portrait;
-      margin: 12mm 15mm;
+      margin: 0mm;
     }
     *, *::before, *::after {
       box-sizing: border-box;
@@ -520,7 +581,7 @@ export function buildA4PrintHtml(receipt: ReceiptData): string {
       print-color-adjust: exact !important;
     }
     html, body {
-      width: 100%;
+      width: 210mm;
       margin: 0 !important;
       padding: 0 !important;
       background: #ffffff;
@@ -529,30 +590,65 @@ export function buildA4PrintHtml(receipt: ReceiptData): string {
       font-size: 11.5px;
       line-height: 1.4;
     }
+    @media print {
+      html, body {
+        width: 210mm !important;
+        margin: 0 !important;
+        padding: 0 !important;
+      }
+    }
+    .a4-page-shell {
+      width: 100%;
+      border-collapse: collapse;
+    }
+    .a4-page-spacer {
+      height: 12mm;
+    }
     .a4-container {
       width: 100%;
       max-width: 100%;
-      margin: 0 auto;
+      padding: 0 15mm;
+      margin: 0;
     }
     .truncate {
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
     }
+    thead {
+      display: table-header-group;
+    }
+    tr, .a4-summary, .a4-footer {
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }
   </style>
 </head>
 <body>
-  <div class="a4-container">
+  <table class="a4-page-shell">
+    <thead>
+      <tr><td class="a4-page-spacer"></td></tr>
+    </thead>
+    <tfoot>
+      <tr><td class="a4-page-spacer"></td></tr>
+    </tfoot>
+    <tbody>
+      <tr>
+        <td>
+          <div class="a4-container">
     <!-- Header -->
     <div style="display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 2px solid #0f172a; padding-bottom: 12px; margin-bottom: 12px;">
-      <div>
-        <h1 style="font-size: 18px; font-weight: 900; color: #0f172a; text-transform: uppercase;">${receipt.clinic.name}</h1>
-        ${receipt.clinic.address ? `<p style="font-size: 11px; color: #475569; margin-top: 2px;">${receipt.clinic.address}</p>` : ''}
-        <div style="font-size: 11px; color: #64748b; margin-top: 4px; display: flex; gap: 12px;">
-          ${receipt.clinic.phone ? `<span>Phone: ${receipt.clinic.phone}</span>` : ''}
-          ${receipt.clinic.email ? `<span>Email: ${receipt.clinic.email}</span>` : ''}
+      <div style="display: flex; align-items: flex-start; gap: 10px;">
+        ${receipt.clinic.logo_url ? `<img src="${receipt.clinic.logo_url}" style="max-height: 44px; max-width: 90px; object-fit: contain; border-radius: 4px; flex-shrink: 0;" alt="" />` : ''}
+        <div>
+          <h1 style="font-size: 18px; font-weight: 900; color: #0f172a; text-transform: uppercase;">${receipt.clinic.name}</h1>
+          ${receipt.clinic.address ? `<p style="font-size: 11px; color: #475569; margin-top: 2px;">${receipt.clinic.address}</p>` : ''}
+          <div style="font-size: 11px; color: #64748b; margin-top: 4px; display: flex; gap: 12px;">
+            ${receipt.clinic.phone ? `<span>Phone: ${receipt.clinic.phone}</span>` : ''}
+            ${receipt.clinic.email ? `<span>Email: ${receipt.clinic.email}</span>` : ''}
+          </div>
+          ${receipt.clinic.gstin ? `<p style="font-size: 10.5px; font-weight: 700; color: #334155; margin-top: 3px;">GSTIN: ${receipt.clinic.gstin}</p>` : ''}
         </div>
-        ${receipt.clinic.gstin ? `<p style="font-size: 10.5px; font-weight: 700; color: #334155; margin-top: 3px;">GSTIN: ${receipt.clinic.gstin}</p>` : ''}
       </div>
       <div style="text-align: right;">
         <span style="display: inline-block; padding: 3px 8px; border-radius: 4px; background: #f1f5f9; color: #0f172a; font-weight: 800; font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 4px;">
@@ -726,7 +822,7 @@ export function buildA4PrintHtml(receipt: ReceiptData): string {
     </div>
 
     <!-- Footer Signature -->
-    <div style="margin-top: 40px; padding-top: 16px; border-top: 1px solid #e2e8f0; display: flex; justify-content: space-between; align-items: flex-end; font-size: 10px; color: #64748b;">
+    <div class="a4-footer" style="margin-top: 40px; padding-top: 16px; border-top: 1px solid #e2e8f0; display: flex; justify-content: space-between; align-items: flex-end; font-size: 10px; color: #64748b;">
       <div>
         Generated by ${receipt.clinic.name || 'Healthiva Clinic'} on ${new Date(receipt.generated_at).toLocaleString('en-IN')}
       </div>
@@ -735,7 +831,11 @@ export function buildA4PrintHtml(receipt: ReceiptData): string {
         <span style="font-weight: 700;">Authorized Signatory</span>
       </div>
     </div>
-  </div>
+          </div>
+        </td>
+      </tr>
+    </tbody>
+  </table>
 </body>
 </html>`;
 }
@@ -751,22 +851,23 @@ export function buildA4PrintHtml(receipt: ReceiptData): string {
  *  4. Waits for document ready and `fonts.ready` before invoking print.
  */
 export function executeIsolatedPrint(htmlContent: string) {
-  let iframe = document.getElementById('healthiva-isolated-print-frame') as HTMLIFrameElement | null;
-  if (!iframe) {
-    iframe = document.createElement('iframe');
-    iframe.id = 'healthiva-isolated-print-frame';
-    iframe.style.position = 'fixed';
-    iframe.style.left = '-10000px';
-    iframe.style.top = '0';
-    iframe.style.width = '1000px';
-    iframe.style.height = '1000px';
-    iframe.style.border = '0';
-    iframe.style.opacity = '0';
-    iframe.style.pointerEvents = 'none';
-    iframe.setAttribute('aria-hidden', 'true');
-    iframe.setAttribute('tabindex', '-1');
-    document.body.appendChild(iframe);
+  const existing = document.getElementById('healthiva-isolated-print-frame');
+  if (existing && existing.parentNode) {
+    existing.parentNode.removeChild(existing);
   }
+  const iframe = document.createElement('iframe');
+  iframe.id = 'healthiva-isolated-print-frame';
+  iframe.style.position = 'fixed';
+  iframe.style.left = '-10000px';
+  iframe.style.top = '0';
+  iframe.style.width = '1000px';
+  iframe.style.height = '1000px';
+  iframe.style.border = '0';
+  iframe.style.opacity = '0';
+  iframe.style.pointerEvents = 'none';
+  iframe.setAttribute('aria-hidden', 'true');
+  iframe.setAttribute('tabindex', '-1');
+  document.body.appendChild(iframe);
 
   const frameDoc = iframe.contentWindow?.document || iframe.contentDocument;
   const frameWin = iframe.contentWindow;
@@ -779,7 +880,10 @@ export function executeIsolatedPrint(htmlContent: string) {
   frameDoc.write(htmlContent);
   frameDoc.close();
 
+  let printed = false;
   const doPrint = () => {
+    if (printed) return;
+    printed = true;
     try {
       frameWin.focus();
       frameWin.print();
@@ -788,17 +892,29 @@ export function executeIsolatedPrint(htmlContent: string) {
     }
   };
 
-  if (frameWin.document.fonts && frameWin.document.fonts.ready) {
-    frameWin.document.fonts.ready
-      .then(() => {
-        setTimeout(doPrint, 150);
+  const imgs = Array.from(frameDoc.querySelectorAll('img'));
+  const imgPromises = imgs.map(
+    (img) =>
+      new Promise<void>((resolve) => {
+        if (img.complete) {
+          resolve();
+          return;
+        }
+        img.addEventListener('load', () => resolve(), { once: true });
+        img.addEventListener('error', () => resolve(), { once: true });
       })
-      .catch(() => {
-        setTimeout(doPrint, 250);
-      });
-  } else {
-    setTimeout(doPrint, 300);
-  }
+  );
+  const fontsPromise =
+    frameWin.document.fonts && frameWin.document.fonts.ready
+      ? frameWin.document.fonts.ready.catch(() => undefined)
+      : Promise.resolve();
+
+  Promise.race([
+    Promise.all([fontsPromise, ...imgPromises]),
+    new Promise<void>((resolve) => setTimeout(resolve, 1200)),
+  ]).then(() => {
+    setTimeout(doPrint, 120);
+  });
 }
 
 export function ReceiptModal({
@@ -808,9 +924,30 @@ export function ReceiptModal({
   token,
   onClose,
 }: ReceiptModalProps) {
+  // Prevent background page scrolling while modal is open
+  useModalScrollLock(true);
+
   const [format, setFormat] = useState<ReceiptFormat>(initialFormat);
   const [labelDesign, setLabelDesign] = useState<LabelDesignVariant>('design_a');
+  const [printProfile, setPrintProfile] = useState<PrintProfile>(() => {
+    if (typeof window === 'undefined') return 'actual_size';
+    try {
+      const saved = window.localStorage.getItem(PRINT_PROFILE_STORAGE_KEY);
+      return saved === 'standard_sheet' ? 'standard_sheet' : 'actual_size';
+    } catch {
+      return 'actual_size';
+    }
+  });
   const [receipt, setReceipt] = useState<ReceiptData | null>(null);
+
+  const handleProfileChange = (next: PrintProfile) => {
+    setPrintProfile(next);
+    try {
+      window.localStorage.setItem(PRINT_PROFILE_STORAGE_KEY, next);
+    } catch {
+      // Ignore storage errors in restricted environments
+    }
+  };
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -863,13 +1000,13 @@ export function ReceiptModal({
     if (!receipt) return;
 
     if (format === 'chart_label') {
-      const html = buildLabelPrintHtml(labelDesign, receipt);
+      const html = buildLabelPrintHtml(labelDesign, receipt, printProfile);
       executeIsolatedPrint(html);
     } else if (format === 'thermal_80mm') {
-      const html = buildThermalPrintHtml(receipt);
+      const html = buildThermalPrintHtml(receipt, printProfile);
       executeIsolatedPrint(html);
     } else {
-      const html = buildA4PrintHtml(receipt);
+      const html = buildA4PrintHtml(receipt, printProfile);
       executeIsolatedPrint(html);
     }
   };
@@ -890,7 +1027,7 @@ export function ReceiptModal({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [receipt, format, labelDesign, onClose]);
+  }, [receipt, format, labelDesign, printProfile, onClose]);
 
   return (
     <div
@@ -921,9 +1058,9 @@ export function ReceiptModal({
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto justify-end">
             {/* Format Toggle */}
-            <div className="inline-flex rounded-xl bg-slate-200/80 p-0.5 text-xs font-bold text-slate-600">
+            <div className="inline-flex flex-wrap rounded-xl bg-slate-200/80 p-0.5 text-xs font-bold text-slate-600">
               <button
                 type="button"
                 onClick={() => setFormat('thermal_80mm')}
@@ -973,6 +1110,54 @@ export function ReceiptModal({
               <XIcon className="w-4 h-4" />
             </button>
           </div>
+        </div>
+
+        {/* Compact Print Profile Selector Bar */}
+        <div className="px-5 py-2 bg-white border-b border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-2">
+            <span className="font-extrabold text-slate-600 uppercase tracking-wider text-[10px]">
+              Print Profile:
+            </span>
+            <div className="inline-flex rounded-lg bg-slate-100 p-0.5 border border-slate-200/80">
+              <button
+                type="button"
+                data-testid="print-profile-actual"
+                onClick={() => handleProfileChange('actual_size')}
+                className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-all cursor-pointer ${
+                  printProfile === 'actual_size'
+                    ? 'bg-white text-slate-900 shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Actual Size
+              </button>
+              <button
+                type="button"
+                data-testid="print-profile-standard"
+                onClick={() => handleProfileChange('standard_sheet')}
+                className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-all cursor-pointer ${
+                  printProfile === 'standard_sheet'
+                    ? 'bg-white text-slate-900 shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Standard Sheet
+              </button>
+            </div>
+          </div>
+          <span className="text-[10px] text-slate-500 font-semibold">
+            {printProfile === 'actual_size'
+              ? format === 'thermal_80mm'
+                ? '80mm Roll • 100%'
+                : format === 'chart_label'
+                ? '100×50mm Label • 100%'
+                : 'A4 Portrait • 100%'
+              : format === 'thermal_80mm'
+              ? 'A5 Portrait • 125% scale'
+              : format === 'chart_label'
+              ? 'A5 Landscape • 200% scale'
+              : 'A4 Portrait • 100% scale'}
+          </span>
         </div>
 
         {/* Sub-toolbar: Design Selection for Chart Label (100x50mm) */}

@@ -314,15 +314,16 @@ export function validateClinicScheduleConfig(raw: unknown): ScheduleConfigValida
 
     const dObj = dayRaw as Record<string, unknown>;
     const isClosed = Boolean(dObj.is_closed);
+    const is24Hours = !isClosed && Boolean(dObj.is_24_hours);
     const closedReason = typeof dObj.closed_reason === 'string' ? dObj.closed_reason.trim() : undefined;
 
     const validatedShifts: ShiftWindow[] = [];
     if (!isClosed) {
-      if (!Array.isArray(dObj.shifts)) {
+      if (!is24Hours && !Array.isArray(dObj.shifts)) {
         errors.push(`${day}: shifts must be an array when clinic is open`);
-      } else if (dObj.shifts.length === 0) {
+      } else if (!is24Hours && Array.isArray(dObj.shifts) && dObj.shifts.length === 0) {
         errors.push(`${day}: at least one shift must be defined when clinic is not closed`);
-      } else {
+      } else if (Array.isArray(dObj.shifts)) {
         for (let i = 0; i < dObj.shifts.length; i++) {
           const shift = validateShiftWindow(dObj.shifts[i], i, day, errors);
           if (shift) {
@@ -353,6 +354,7 @@ export function validateClinicScheduleConfig(raw: unknown): ScheduleConfigValida
 
     sanitizedWeekly[day] = {
       is_closed: isClosed,
+      is_24_hours: is24Hours ? true : undefined,
       closed_reason: isClosed ? closedReason || 'Closed' : undefined,
       shifts: validatedShifts,
     };
@@ -455,6 +457,21 @@ export function resolveEffectiveClinicSchedule(
               shifts: [],
             };
             isBranchOverride = true;
+          } else if (branchDay.is_24_hours === true) {
+            const tempErrors: string[] = [];
+            const validShifts: ShiftWindow[] = [];
+            if (Array.isArray(branchDay.shifts)) {
+              for (let sIdx = 0; sIdx < branchDay.shifts.length; sIdx++) {
+                const validated = validateShiftWindow(branchDay.shifts[sIdx], sIdx, day, tempErrors);
+                if (validated) validShifts.push(validated);
+              }
+            }
+            baseline.weekly_schedule[day] = {
+              is_closed: false,
+              is_24_hours: true,
+              shifts: validShifts,
+            };
+            isBranchOverride = true;
           } else if (Array.isArray(branchDay.shifts) && branchDay.shifts.length > 0) {
             // Validate branch shifts
             const tempErrors: string[] = [];
@@ -509,9 +526,10 @@ export function generateClinicTimeSlots(options: GenerateSlotsOptions): Generate
 
   const slotInterval = schedule.slot_duration_minutes;
   const apptDuration = schedule.appointment_duration_minutes;
+  const is24Hours = !daySchedule.is_closed && Boolean(daySchedule.is_24_hours);
 
   // If day is closed, return empty shifts immediately
-  if (daySchedule.is_closed || !daySchedule.shifts || daySchedule.shifts.length === 0) {
+  if (daySchedule.is_closed || (!is24Hours && (!daySchedule.shifts || daySchedule.shifts.length === 0))) {
     return {
       date: dateStr,
       dayOfWeek,
@@ -526,6 +544,10 @@ export function generateClinicTimeSlots(options: GenerateSlotsOptions): Generate
       bookedSlots: 0,
     };
   }
+
+  const effectiveShifts: ShiftWindow[] = is24Hours
+    ? [{ name: 'Open 24 Hours', start: '00:00', end: '24:00' }]
+    : daySchedule.shifts;
 
   // Filter active appointments for booking conflict check
   const activeAppts = appointments.filter((appt) => {
@@ -543,9 +565,9 @@ export function generateClinicTimeSlots(options: GenerateSlotsOptions): Generate
 
   const currentEvaluationMs = nowMs ?? Date.now();
 
-  for (const shift of daySchedule.shifts) {
-    const shiftStartMin = timeToMinutes(shift.start);
-    const shiftEndMin = timeToMinutes(shift.end);
+  for (const shift of effectiveShifts) {
+    const shiftStartMin = shift.start === '24:00' ? 1440 : timeToMinutes(shift.start);
+    const shiftEndMin = shift.end === '24:00' ? 1440 : timeToMinutes(shift.end);
     const shiftSlots: GeneratedSlot[] = [];
 
     // Step through the shift window at slotInterval increments
@@ -622,13 +644,16 @@ export function generateClinicTimeSlots(options: GenerateSlotsOptions): Generate
       totalSlots++;
       if (isBooked || overlapsBreak) {
         bookedSlots++;
-      } else {
+      } else if (!isPast) {
         availableSlots++;
       }
     }
 
-    const shiftDisplayHours = `${formatTimeDisplay(shift.start)} – ${formatTimeDisplay(shift.end)}`;
-    const availableInShift = shiftSlots.filter((s) => !s.isBooked && !s.overlapsBreak).length;
+    const shiftDisplayHours =
+      shift.end === '24:00'
+        ? '12:00 AM – 12:00 AM (24 Hours)'
+        : `${formatTimeDisplay(shift.start)} – ${formatTimeDisplay(shift.end)}`;
+    const availableInShift = shiftSlots.filter((s) => !s.isBooked && !s.overlapsBreak && !s.isPast).length;
 
     generatedShifts.push({
       name: shift.name,
@@ -686,16 +711,37 @@ export function validateAppointmentWithinSchedule(
     };
   }
 
+  const apptStartMin = timeToMinutes(timeStr);
+  const safeDuration = Math.max(1, durationMinutes);
+  const apptEndMin = apptStartMin + safeDuration;
+
+  if (daySchedule.is_24_hours) {
+    if (apptEndMin > 1440) {
+      const nextDayIdx = (DAYS_OF_WEEK.indexOf(dayOfWeek) + 1) % DAYS_OF_WEEK.length;
+      const nextDaySchedule = schedule.weekly_schedule[DAYS_OF_WEEK[nextDayIdx]];
+      if (!nextDaySchedule || nextDaySchedule.is_closed || !nextDaySchedule.is_24_hours) {
+        return {
+          valid: false,
+          error: `Appointment duration (${safeDuration} mins) extends past midnight into closed hours on the following day`,
+        };
+      }
+    }
+    return {
+      valid: true,
+      matchedShift: {
+        name: 'Open 24 Hours',
+        start: '00:00',
+        end: '24:00',
+      },
+    };
+  }
+
   if (!daySchedule.shifts || daySchedule.shifts.length === 0) {
     return {
       valid: false,
       error: `Clinic is closed on ${capitalizedDay} (no operating shifts scheduled)`,
     };
   }
-
-  const apptStartMin = timeToMinutes(timeStr);
-  const safeDuration = Math.max(1, durationMinutes);
-  const apptEndMin = apptStartMin + safeDuration;
 
   // 2. Locate the shift that contains the appointment start time
   let matchedShift: ShiftWindow | null = null;

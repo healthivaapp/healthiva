@@ -25,6 +25,8 @@ import type { ResolvedOrgEntitlements } from '../entitlements';
 import { evaluateOrthogonalAccess } from '../server-auth';
 import { resolveActiveFormSchema } from './form-service';
 import { validateCustomFieldsPayload } from '../validation/custom-fields';
+import { resolveEffectiveClinicSchedule, validateAppointmentWithinSchedule } from '../utils/scheduling';
+import { DEFAULT_CLINIC_TIMEZONE, getClinicNow } from '../utils/timezone';
 
 // ============================================================================
 // 1. CONSTANTS & DOMAIN TYPES
@@ -713,6 +715,63 @@ export async function checkInWithUpfrontBilling(params: {
     sanitizedCustomFields = input.custom_fields || {};
   }
 
+  // 4c. Enforce active patient status for new walk-ins (prevent accidental reactivation via trigger)
+  if (!input.appointment_id) {
+    const { data: patientRow } = await ctx.client
+      .from('patients')
+      .select('id, status')
+      .eq('id', input.patient_id)
+      .eq('organization_id', ctx.organizationId)
+      .maybeSingle();
+
+    if (!patientRow) {
+      return {
+        success: false,
+        error: 'Patient not found in your clinic organization.',
+        code: 'PATIENT_NOT_FOUND',
+        status: 404,
+      };
+    }
+
+    if (patientRow.status !== 'active') {
+      return {
+        success: false,
+        error: `Cannot create a new walk-in for an ${patientRow.status} patient. Please restore the patient to active status first.`,
+        code: 'PATIENT_NOT_ACTIVE',
+        status: 409,
+      };
+    }
+
+    // 4d. Enforce current effective clinic-local schedule for new walk-ins (no emergency bypass)
+    const workflowObj = (settingsRow.workflow_json as Record<string, any>) || {};
+    const orgSchedule = workflowObj.scheduling ?? workflowObj;
+    const branchSchedules = (workflowObj.branch_schedules as Record<string, any>) || {};
+    const effectiveSchedule = resolveEffectiveClinicSchedule(
+      orgSchedule,
+      branchSchedules[input.clinic_id],
+      input.clinic_id
+    );
+    const clinicTz = ctx.timezone || DEFAULT_CLINIC_TIMEZONE;
+    const clinicNow = getClinicNow(clinicTz);
+    const walkInScheduleCheck = validateAppointmentWithinSchedule({
+      schedule: effectiveSchedule,
+      dateStr: clinicNow.date,
+      timeStr: clinicNow.time,
+      durationMinutes: 1,
+      timezone: clinicTz,
+    });
+    if (!walkInScheduleCheck.valid) {
+      return {
+        success: false,
+        error:
+          walkInScheduleCheck.error ||
+          'Walk-in check-in is not allowed outside configured clinic operating hours.',
+        code: 'SCHEDULE_CLOSED_OR_OUTSIDE_HOURS',
+        status: 400,
+      };
+    }
+  }
+
   // 5. Invoke Canonical Transactional RPC
   const { data: rpcResult, error: rpcError } = await ctx.client.rpc(
     'fn_checkin_with_upfront_billing',
@@ -752,7 +811,9 @@ export async function checkInWithUpfrontBilling(params: {
       errorCode = 'SUBSCRIPTION_LOCKED';
     } else if (errorMsg.includes('Conflict') || errorMsg.includes('uq_invoices_idempotency')) {
       statusCode = 409;
-      errorCode = 'IDEMPOTENCY_CONFLICT';
+      errorCode = errorMsg.includes('Cannot create a new walk-in')
+        ? 'PATIENT_NOT_ACTIVE'
+        : 'IDEMPOTENCY_CONFLICT';
     } else if (errorMsg.includes('Data Integrity Violation') || rpcError.code === 'P0004') {
       statusCode = 500;
       errorCode = 'DATA_INTEGRITY_VIOLATION';
